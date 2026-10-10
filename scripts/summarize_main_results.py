@@ -68,7 +68,16 @@ def load_results(arguments):
             continue
         if task not in (*SCBENCH_TASKS, "ruler_4096"):
             raise SystemExit(f"unknown task in {path}: {task!r}")
-        model = "flashnext" if "Flash-Next" in str(config.get("model", "")) or (rows and "arm" in rows[0]) else "27b"
+        model = config.get("model_family")
+        if model is None:
+            # Legacy results have no model_family; use their evaluator schema when possible.
+            checkpoint = str(config.get("model", ""))
+            if config.get("task") == "ruler" or (rows and "arm" in rows[0]) or "Flash-Next" in checkpoint:
+                model = "flashnext"
+            elif "Qwen3.8-27B" in checkpoint or (task != "ruler_4096" and rows and "method" in rows[0]):
+                model = "27b"
+        if model not in MODEL_NAMES:
+            raise SystemExit(f"missing or unknown model_family in {path}; identify the checkpoint as 27b or flashnext")
         key = model, task
         if key in results:
             raise SystemExit(f"duplicate result for {model}/{task}: {results[key][0]} and {path}")

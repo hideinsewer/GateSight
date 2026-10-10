@@ -12,7 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from dataset_fetch import load_scbench
-from paths import CONFIGS, MODELS, RESULTS, recorded, save_json
+from paths import CONFIGS, MODELS, RESULTS, artifact_state, recorded, save_json
 from model_limits import GENERATION_RESERVE, default_max_input, model_max_positions
 from scbench_metrics import score_lenient, score_one, score_summary
 from scbench_tasks import (
@@ -314,7 +314,13 @@ def main():
         "arms": args.arms,
         "max_input": args.max_input,
         "model": recorded(MODEL),
+        "model_family": "flashnext",
         "tensor_parallel": TENSOR_PARALLEL,
+        "artifacts": artifact_state(
+            scorer=os.environ["KVC_SCORER_PATH"],
+            gate=os.environ["KVC_GATE_PATH"],
+            tri_stats=os.environ["KVC_TRI_STATS"],
+        ),
         "plugin": recorded(plugin_path),
         "plugin_digest": plugin_digest(plugin_path),
         "scorer": recorded(scorer_path),
@@ -333,9 +339,11 @@ def main():
             raise FileExistsError(f"{out} exists; pass --resume")
         payload = json.loads(source.read_text())
         mismatch = resume_config_mismatch(payload["config"], config)
-        assert not mismatch, "resume configuration differs: " + ", ".join(
-            f"{key}: {old!r} -> {new!r}" for key, (old, new) in mismatch.items()
-        )
+        if mismatch:
+            raise ValueError(
+                "resume configuration differs for " + ", ".join(mismatch)
+                + "; use a new --out or runner --result-name"
+            )
         if source != out:
             payload = {
                 "config": config,

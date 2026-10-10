@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from paths import CONFIGS, MODELS, RESULTS, recorded, save_json
+from paths import CONFIGS, MODELS, RESULTS, artifact_state, recorded, save_json
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
@@ -121,7 +121,13 @@ def main():
         "max_model_len": MAX_MODEL_LEN,
         "max_input": MAX_CTX,
         "model": recorded(MODEL),
+        "model_family": "flashnext",
         "tensor_parallel": TENSOR_PARALLEL,
+        "artifacts": artifact_state(
+            scorer=os.environ["KVC_SCORER_PATH"],
+            gate=os.environ["KVC_GATE_PATH"],
+            tri_stats=os.environ["KVC_TRI_STATS"],
+        ),
         "scorer": recorded(scorer_path),
         "tri_stats": recorded(tri_stats),
         "session": True,
@@ -139,7 +145,8 @@ def main():
         if not args.resume:
             raise FileExistsError(f"{args.out} exists; pass --resume")
         payload = json.loads(args.out.read_text())
-        assert payload.get("config") == config, ("resume configuration differs", payload.get("config"), config)
+        if payload.get("config") != config:
+            raise ValueError("resume configuration differs; use a new --out or runner --result-name")
     else:
         payload = {"config": config, "items": {}, "summary": {}}
     completed = set(payload["items"])

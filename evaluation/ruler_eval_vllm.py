@@ -8,7 +8,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from paths import CONFIGS, MODELS, RESULTS, recorded, save_json
+from paths import CONFIGS, MODELS, RESULTS, artifact_state, recorded, save_json
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
@@ -92,6 +92,13 @@ def main():
     config = {
         "tasks": args.tasks, "per_task": args.per_task, "limit": args.limit,
         "budgets": list(args.budgets), "model": recorded(MODEL),
+        "model_family": "27b",
+        "tensor_parallel": tensor_parallel,
+        "artifacts": artifact_state(
+            scorer=os.environ["KVC_SCORER_PATH"],
+            gate=os.environ["KVC_GATE_PATH"],
+            tri_stats=os.environ["KVC_TRI_STATS"],
+        ),
         "parquet": recorded(args.parquet),
         "parquet_sha256": PARQUET_SHA256,
         "max_model_len": 16384,
@@ -100,7 +107,8 @@ def main():
         if not args.resume:
             raise FileExistsError(f"{args.out} exists; pass --resume")
         payload = json.loads(args.out.read_text())
-        assert payload.get("config") == config, ("resume configuration differs", payload.get("config"), config)
+        if payload.get("config") != config:
+            raise ValueError("resume configuration differs; use a new --out or runner --result-name")
     else:
         payload = {"config": config, "items": {}}
 

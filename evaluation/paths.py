@@ -1,6 +1,7 @@
 """Default locations, relative to the repository root (the environment variables override them), and the
 result-file writer shared by the evaluators."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,17 @@ def recorded(path):
         return None
     path = Path(os.path.abspath(path))
     return str(path.relative_to(REPO)) if path.is_relative_to(REPO) else str(path)
+
+
+def artifact_state(**paths):
+    """Record paths and contents so replaced artifacts cannot reuse old results."""
+    return {
+        name: None if path is None else {
+            "path": recorded(path),
+            "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+        }
+        for name, path in paths.items()
+    }
 
 
 def save_json(path, payload):

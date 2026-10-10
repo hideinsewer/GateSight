@@ -26,6 +26,7 @@ evaluation/   SCBench and RULER-4096 evaluators, metrics, scoring-cost measureme
 models/       checksum manifests of the two base checkpoints (downloaded here)
 plugin/       vLLM plugins: qwen38_27b (Qwen3.8-27B) and qwen38_flash_next (Qwen3.8-Flash-Next)
 scripts/      model download, SCBench prefetch, result summary
+tests/        CPU regression checks for resume validation, summaries and training runners
 training/     training corpus, rollout utility labels and estimator training for both models
 ```
 
@@ -96,6 +97,11 @@ docker/run.sh flashnext --gpu 0 -- bash docker/run_main_experiments.sh flashnext
 Per-query results are written to `results/qwen38_27b/<task>.json` and `results/qwen38_flash_next/<task>.json`
 (resumable), with `summary.md` and `data_main_results.csv` per model. `--smoke` runs two contexts and two budgets; `--dry-run` prints the plan.
 
+Resume checks include the paths and SHA-256 hashes of the scorer, gate table and TriAttention statistics.
+Changed artifacts, or older results without these checks, require a new `--result-name` (runner) or `--out`
+(evaluator); existing results are left untouched. Summaries use the recorded `model_family`, so custom
+checkpoint directory names work. Legacy results remain readable when their model can be identified.
+
 **Layer-allocation ablation** (Qwen3.8-27B; gate-proportional, flat and PyramidKV budgets for the same
 estimator on SCBench kv, qa_eng, many_shot and RULER-4096 cwe, niah_multiquery, niah_multivalue, niah_single_3):
 
@@ -136,6 +142,12 @@ docker/run.sh flashnext --gpu 0 -- bash docker/run_flashnext_scorer_training.sh 
 ```
 
 Point `KVC_SCORER_PATH`, `KVC_GATE_PATH` and `KVC_TRI_STATS` at the outputs to evaluate a retrained estimator.
+
+The regression checks for resume validation, result summaries and window-sweep failures run without a GPU:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## Citation
 

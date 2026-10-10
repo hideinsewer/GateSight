@@ -9,7 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from dataset_fetch import load_scbench
-from paths import CONFIGS, MODELS, RESULTS, recorded, save_json
+from paths import CONFIGS, MODELS, RESULTS, artifact_state, recorded, save_json
 from model_limits import GENERATION_RESERVE, default_max_input, model_max_positions
 from scbench_metrics import score_lenient, score_one, score_summary
 from scbench_tasks import (
@@ -30,6 +30,8 @@ os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 # randomisation is irrelevant — no deprecated VLLM_DISABLE_REQUEST_ID_RANDOMIZATION.
 os.environ.setdefault("KVC_STATS_KEYS", "1")
 
+os.environ.setdefault("KVC_SCORER_PATH", str(CONFIGS / "qwen38_27b/mlp_scorers_umax.npz"))
+os.environ.setdefault("KVC_GATE_PATH", str(CONFIGS / "qwen38_27b/gate_heads.json"))
 os.environ.setdefault("KVC_TRI_STATS", str(CONFIGS / "qwen38_27b/tri_stats.npz"))
 
 import sys
@@ -204,7 +206,13 @@ def main():
         "methods": args.methods,
         "max_input": args.max_input,
         "model": recorded(MODEL),
+        "model_family": "27b",
         "tensor_parallel": TENSOR_PARALLEL,
+        "artifacts": artifact_state(
+            scorer=os.environ["KVC_SCORER_PATH"],
+            gate=os.environ["KVC_GATE_PATH"],
+            tri_stats=os.environ["KVC_TRI_STATS"],
+        ),
         "budget_rule": {
             "ours": "lpow1.0",
             "kvzip": "kvzip_global",
@@ -222,7 +230,8 @@ def main():
         ignore = ("methods", "budget_rule")
         stored = {k: v for k, v in payload["config"].items() if k not in ignore}
         mine = {k: v for k, v in config.items() if k not in ignore}
-        assert stored == mine, (stored, mine)
+        if stored != mine:
+            raise ValueError("resume configuration differs; use a new --out or runner --result-name")
         payload["config"] = config
     else:
         payload = {"config": config, "rows": [], "summary": {}}

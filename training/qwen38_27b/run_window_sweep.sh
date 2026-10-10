@@ -13,4 +13,8 @@ for w in ${2:-3 9 12}; do
         > "$FT_DIR/train_umax_w$w.log" 2>&1 &
     pids+=($!)
 done
-wait "${pids[@]}"
+status=0
+for pid in "${pids[@]}"; do
+    wait "$pid" || status=$?
+done
+exit "$status"
