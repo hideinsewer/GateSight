@@ -1,0 +1,8 @@
+.git
+.cache/
+models/
+data/
+results/
+**/__pycache__/
+**/*.pyc
+docker/vendor/*.whl

@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use GateSight, please cite this work using the metadata below."
+type: software
+title: "GateSight: Recurrent Memory Anticipates Attention Memory for Query-Agnostic KV Eviction in Hybrid LLMs"
+authors:
+  - family-names: Li
+    given-names: Junjie
+    affiliation: Shanghai Jiao Tong University
+  - family-names: Lou
+    given-names: Jiong
+    affiliation: Shanghai Jiao Tong University
+  - family-names: Li
+    given-names: Jie
+    affiliation: Shanghai Jiao Tong University
+repository-code: "https://github.com/hideinsewer/GateSight"
+url: "https://github.com/hideinsewer/GateSight"
+license: MIT
+date-released: 2026-10-10

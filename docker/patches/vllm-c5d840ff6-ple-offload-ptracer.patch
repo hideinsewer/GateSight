@@ -1,0 +1,27 @@
+diff --git a/vllm/v1/ple_offload/worker.py b/vllm/v1/ple_offload/worker.py
+index 0784a6e..c9e016e 100644
+--- a/vllm/v1/ple_offload/worker.py
++++ b/vllm/v1/ple_offload/worker.py
+@@ -20,6 +20,7 @@ Class structure mirrors the GPU worker pattern in multiproc_executor.py:
+ """
+ 
+ import contextlib
++import ctypes
+ import multiprocessing.process
+ import pickle
+ import signal
+@@ -209,6 +210,14 @@ class PleOffloadWorker:
+             proc.start()
+         finally:
+             parent._config["daemon"] = saved_daemon
++        if proc.pid is None:
++            raise RuntimeError("PLE offload worker started without a PID")
++        # Allow this exact child to import the parent's CUDA IPC handles when
++        # Linux Yama ptrace_scope=1. This keeps the system policy unchanged.
++        libc = ctypes.CDLL(None, use_errno=True)
++        if libc.prctl(0x59616D61, proc.pid, 0, 0, 0) != 0:  # PR_SET_PTRACER
++            error = ctypes.get_errno()
++            raise OSError(error, "prctl(PR_SET_PTRACER) failed")
+         ready_writer.close()
+         return PleOffloadWorkerHandle(
+             proc=proc,

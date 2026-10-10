@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.cache/
+models/*
+!models/manifests/
+data/*
+!data/ruler_4096/
+results/
+docker/vendor/*.whl
