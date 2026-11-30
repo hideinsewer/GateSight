@@ -471,78 +471,18 @@ def kvzip_global_budget(scores, n, prot, p):
     return K_layers, E_layers
 
 
-def adakv_layer_budget(scores, n, prot, p, alpha=0.2):
-    """Ada-KV allocation across layers with equal heads (block-table invariant).
-
-    Feng et al. (NeurIPS 2025, arXiv:2407.11550) print the Algorithm 2 safeguard
-    as alpha * adaptive + (1 - alpha) * uniform, but the official FFY0/AdaKV
-    AdaptiveSnapKVCluster uses budget = round(counts * (1 - floor_ratio) +
-    floor_capacity), with floor_capacity = floor_ratio * base_capacity.
-    Appendix A.3 ("a smaller alpha allows for more aggressive budget allocation")
-    agrees with the code: (1 - alpha) adaptively and alpha uniformly. We follow
-    the code with the paper's fixed alpha = 0.2, applied across layers while
-    keeping each layer's four heads equal. Alpha = 0 reduces to
-    kvzip_global_budget; alpha = 1 reduces to the flat allocation.
-    """
-    assert scores.shape == (16, n, 4), "adakv requires all four KV heads"
-    assert n > 0 and 0 <= prot <= n and 0 <= p <= 1
-    assert 0 <= alpha <= 1 and np.isfinite(alpha), f"invalid kvc adakv alpha: {alpha!r}"
-    body = scores[:, prot:n, :].astype(np.float64, copy=False).reshape(16, -1)
-    cap = n - prot
-    k_avg = int(round(p * cap))
-    target = 16 * k_avg
-    k_min = min(4, k_avg)
-    assert prot + k_avg >= 1, "kvc requires at least one retained token per layer"
-    assert 16 * k_min <= target <= 16 * cap, (target, cap)
-    B = 4 * target
-    flat = body.reshape(-1)
-    if B == 0:
-        counts = np.zeros(16, dtype=np.int64)
-    elif B >= flat.size:
-        counts = np.full(16, cap * 4, dtype=np.int64)
-    else:
-        idx = np.argpartition(-flat, B - 1)[:B]
-        counts = np.bincount(idx // body.shape[1], minlength=16).astype(np.int64)
-    quota = (1 - alpha) * counts / 4.0 + alpha * k_avg
-    k = _round_layer_budget(quota, target, cap)
-    K_layers = [int(prot + v) for v in k]
-    E_layers = [n - value for value in K_layers]
-    return K_layers, E_layers
-
-
-def _adakv_alpha(budget):
-    budget_error = (
-        f"invalid kvc budget: {budget!r}; expected adakv or "
-        "adakv<alpha> with finite 0 <= alpha <= 1"
-    )
-    assert isinstance(budget, str) and budget.startswith("adakv"), budget_error
-    try:
-        alpha = float(budget[5:]) if len(budget) > 5 else 0.2
-    except ValueError as error:
-        raise AssertionError(budget_error) from error
-    assert 0 <= alpha <= 1 and np.isfinite(alpha), budget_error
-    return alpha
-
-
 def is_score_budget(budget):
-    if budget == "kvzip_global":
-        return True
-    if isinstance(budget, str) and budget.startswith("adakv"):
-        _adakv_alpha(budget)
-        return True
-    return False
+    return budget == "kvzip_global"
 
 
 def score_budget_layers(budget, scores, n, prot, p):
-    if budget == "kvzip_global":
-        return kvzip_global_budget(scores, n, prot, p)
-    return adakv_layer_budget(scores, n, prot, p, _adakv_alpha(budget))
+    assert budget == "kvzip_global", f"invalid kvc score budget: {budget!r}"
+    return kvzip_global_budget(scores, n, prot, p)
 
 
 def validate_fork(fork):
     budget = fork.get("budget")
     is_pyramid = isinstance(budget, str) and budget.startswith("pyramid")
-    is_adakv = isinstance(budget, str) and budget.startswith("adakv")
     assert budget in ("lpow1.0", "flat") or is_pyramid or is_score_budget(budget), (
         f"invalid kvc fork budget: {budget!r}"
     )
@@ -553,9 +493,9 @@ def validate_fork(fork):
         method = fork["method"]
         assert method in ("umax", "snapkv_qa", "kvzip", "kvzap", "triattention", "keydiff")
         if method == "umax":
-            assert budget in ("lpow1.0", "flat") or is_pyramid or is_adakv
+            assert budget in ("lpow1.0", "flat") or is_pyramid
         if method == "kvzap":
-            assert budget in ("kvzip_global", "flat") or is_adakv
+            assert budget in ("kvzip_global", "flat")
         if method == "keydiff":
             assert budget == "flat"
     assert 0 <= float(fork["p"]) <= 1, f"invalid kvc fork p: {fork['p']}"

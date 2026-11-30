@@ -30,7 +30,6 @@ from kvzip_prompts import KVZIP_CHUNK, N_SINK, chat_split_texts, reconstruction_
 
 FAMILY_RULES = {"ours": "lpow1.0", "ours_flat": "flat", "ours_pyramid": "pyramid"}
 BASELINE_ARMS = {
-    "ours_adakv": ("umax", "adakv"),
     "snapkv": ("snapkv_qa", "flat"),
     "kvzip": ("kvzip", "kvzip_global"),
     "kvzap": ("kvzap", "kvzip_global"),
@@ -194,8 +193,6 @@ def main():
             if existing is not None:
                 no_prune_run = existing.get("runs", {}).get("no_prune", no_prune_run)
             score_sec = {(family_arms[0] if family_arms else "ours"): create_stats["score_seconds"]}
-            if "ours_adakv" in arm_budgets:
-                score_sec["ours_adakv"] = create_stats["score_seconds"]
             report = {
                 "task": task,
                 "i": i,

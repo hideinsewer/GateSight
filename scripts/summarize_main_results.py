@@ -32,7 +32,6 @@ EXTRA_TITLES = {
 METHOD_NAMES = {
     "ours_flat": "ours-flat",
     "ours_pyramid": "ours-pyramid",
-    "ours_adakv": "ours-adakv",
     "umax": "ours",
     "umax_flat": "ours-flat",
     "umax_pyramid": "ours-pyramid",
@@ -45,7 +44,6 @@ METHOD_ORDER = {
             "ours",
             "ours-flat",
             "ours-pyramid",
-            "ours-adakv",
             "kvzap",
             "snapkv",
             "kvzip",

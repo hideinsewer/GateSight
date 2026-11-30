@@ -174,9 +174,9 @@ def parse_args():
     parser.add_argument("--n-contexts", type=int, default=8)
     parser.add_argument("--budgets", nargs="+", type=float, default=[0.1, 0.2, 0.5])
     parser.add_argument("--methods", nargs="+",
-                        choices=("ours", "ours_flat", "ours_pyramid", "ours_adakv", "snapkv", "kvzip", "kvzap", "triattention", "keydiff"),
+                        choices=("ours", "ours_flat", "ours_pyramid", "snapkv", "kvzip", "kvzap", "triattention", "keydiff"),
                         default=["ours", "snapkv", "triattention", "kvzip", "keydiff"],
-                        help="ours uses gate-proportional layer budgets; ours_flat, ours_pyramid and ours_adakv use flat, PyramidKV and Ada-KV budgets")
+                        help="ours uses gate-proportional layer budgets; ours_flat and ours_pyramid use flat and PyramidKV budgets")
     parser.add_argument("--max-input", type=int, default=None,
                         help="context tokens accepted; default = the model's max_position_embeddings minus 2048")
     parser.add_argument("--out")
@@ -234,7 +234,6 @@ def main():
             "others": "flat",
             "ours_flat": "flat",
             "ours_pyramid": "pyramid",
-            "ours_adakv": "adakv",
         },
         "session": True,
         "fork": True,
@@ -443,7 +442,6 @@ def main():
                 ("ours", "lpow1.0"),
                 ("ours_flat", "flat"),
                 ("ours_pyramid", "pyramid"),
-                ("ours_adakv", "adakv"),
             ):
                 if method not in args.methods:
                     continue

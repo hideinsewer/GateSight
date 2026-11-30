@@ -115,9 +115,9 @@ docker/run.sh 27b --gpu 0 -- python evaluation/aime_decoding_eval.py --task aime
 docker/run.sh 27b --gpu 0 -- python evaluation/aime_decoding_eval.py --task aime25 --resume
 ```
 
-**Layer-allocation ablation** (Qwen3.8-27B; `ours` gate water-filling, `ours_flat`, `ours_pyramid`, and
-`ours_adakv` with the same estimator on SCBench `kv`, `qa_eng`, `many_shot` and RULER-4096 `cwe`,
-`niah_multiquery`, `niah_multivalue`, `niah_single_3`):
+**Layer-allocation ablation** (Qwen3.8-27B; `ours` gate water-filling, `ours_flat`, and `ours_pyramid`
+with the same estimator on SCBench `kv`, `qa_eng`, `many_shot` and RULER-4096 `cwe`, `niah_multiquery`,
+`niah_multivalue`, `niah_single_3`):
 
 ```bash
 docker/run.sh 27b --gpu 0 -- bash docker/run_allocation_ablation.sh

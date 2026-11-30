@@ -124,7 +124,7 @@ class Pure864ArtifactAndScorerTests(unittest.TestCase):
 
 
 class GateAllocationAndQSATests(unittest.TestCase):
-    def test_27b_24head_layer_mean_and_adakv_budgets(self):
+    def test_27b_24head_layer_mean_and_kvzip_global_budgets(self):
         gate_path = ROOT / "configs/qwen38_27b/gate_heads.json"
         raw = np.asarray(json.loads(gate_path.read_text())["scores"]["mean"], dtype=np.float64)
         expected_kv = raw.reshape(16, 4, 6).mean(-1)
@@ -137,10 +137,10 @@ class GateAllocationAndQSATests(unittest.TestCase):
 
         rng = np.random.default_rng(7)
         scores = rng.standard_normal((16, 64, 4)).astype(np.float32) + np.arange(16)[:, None, None] * 0.4
-        kept_ada, ev_ada = scorer_27b.adakv_layer_budget(scores, 64, 4, 0.25, alpha=0.2)
-        self.assertEqual(sum(kept_ada), 16 * (4 + round(0.25 * 60)))
-        self.assertGreater(kept_ada[-1], kept_ada[0])
-        self.assertEqual([k + e for k, e in zip(kept_ada, ev_ada)], [64] * 16)
+        kept_glob, ev_glob = scorer_27b.kvzip_global_budget(scores, 64, 4, 0.25)
+        self.assertEqual(sum(kept_glob), 16 * (4 + round(0.25 * 60)))
+        self.assertGreater(kept_glob[-1], kept_glob[0])
+        self.assertEqual([k + e for k, e in zip(kept_glob, ev_glob)], [64] * 16)
 
     def test_flashnext_24head_gate_table_and_native_qsa_block_pooling(self):
         gate_path = ROOT / "configs/qwen38_flash_next/gate_heads_qwen38next.npz"
@@ -327,7 +327,7 @@ class BenchmarksDecodingAndSummaryTests(unittest.TestCase):
             save_json(root / "squad.json", {
                 "config": {"task": "squad", "model_family": "27b"},
                 "rows": [
-                    {"method": "ours_adakv", "budget": 0.1, "score": 0.75},
+                    {"method": "ours_pyramid", "budget": 0.1, "score": 0.75},
                     {"method": "kvzap", "budget": 0.1, "score": 0.5},
                 ],
             })
@@ -340,7 +340,7 @@ class BenchmarksDecodingAndSummaryTests(unittest.TestCase):
             })
             groups = summary.result_groups(summary.load_results([root / "squad.json", root / "aime24.json"]))
             rows = list(csv.DictReader(io.StringIO(summary.make_csv(groups))))
-            self.assertIn({"benchmark": "squad_27b", "method": "ours-adakv", "p": "0.1", "accuracy": "75.000000"}, rows)
+            self.assertIn({"benchmark": "squad_27b", "method": "ours-pyramid", "p": "0.1", "accuracy": "75.000000"}, rows)
             self.assertIn({"benchmark": "squad_27b", "method": "kvzap", "p": "0.1", "accuracy": "50.000000"}, rows)
             self.assertIn({"benchmark": "aime24_27b", "method": "ours", "p": "4096", "accuracy": "90.000000"}, rows)
 

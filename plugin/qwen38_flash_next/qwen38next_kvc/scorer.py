@@ -182,13 +182,7 @@ def budget_layers(n, prot, p, budget, gate_path=None):
 
 def kvzip_global_budget(scores, n, prot, p):
     """Rank native 4-token QSA blocks globally by block mean, preserving total budget."""
-    return adakv_qsa_budget(scores, n, prot, p, alpha=0.0)
-
-
-def adakv_qsa_budget(scores, n, prot, p, alpha=0.2):
-    """Ada-KV / global top-B allocation over native 4-token QSA block means."""
     assert n % QSA_BLOCK_SIZE == prot % QSA_BLOCK_SIZE == 0
-    assert 0.0 <= alpha <= 1.0 and np.isfinite(alpha)
     array = np.asarray(scores, dtype=np.float64)
     assert array.shape == (len(FULL_LAYERS), n), array.shape
     assert np.isfinite(array).all()
@@ -207,10 +201,9 @@ def adakv_qsa_budget(scores, n, prot, p, alpha=0.2):
         counts = np.bincount(
             selected // body, minlength=len(FULL_LAYERS)
         ).astype(np.float64)
-        quota = (1.0 - alpha) * counts + alpha * float(flat_body)
         body_layers = _proportional_budget(
             target,
-            np.maximum(quota, 1e-12),
+            np.maximum(counts, 1e-12),
             body,
             min(1, flat_body),
         )
@@ -223,23 +216,12 @@ def adakv_qsa_budget(scores, n, prot, p, alpha=0.2):
 
 
 def is_score_budget_qsa(budget):
-    if budget == "kvzip_global":
-        return True
-    if isinstance(budget, str) and budget.startswith("adakv"):
-        rest = budget[5:]
-        val = float(rest) if rest else 0.2
-        assert 0.0 <= val <= 1.0 and np.isfinite(val)
-        return True
-    return False
+    return budget == "kvzip_global"
 
 
 def score_budget_layers_qsa(budget, scores, n, prot, p):
-    if budget == "kvzip_global":
-        return kvzip_global_budget(scores, n, prot, p)
-    assert isinstance(budget, str) and budget.startswith("adakv")
-    rest = budget[5:]
-    alpha = float(rest) if rest else 0.2
-    return adakv_qsa_budget(scores, n, prot, p, alpha=alpha)
+    assert budget == "kvzip_global", f"invalid kvc QSA score budget: {budget!r}"
+    return kvzip_global_budget(scores, n, prot, p)
 
 
 def _parse_stats_key(sampling_params):
