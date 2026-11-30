@@ -20,10 +20,39 @@ MIXED_SUBTASKS = {
     "scbench_summary_with_needles": ("scbench_summary", "scbench_passkey"),
     "scbench_repoqa_and_kv": ("scbench_repoqa", "scbench_kv"),
 }
-METHOD_NAMES = {"ours_flat": "ours-flat", "ours_pyramid": "ours-pyramid"}
+EXTRA_TASKS = ("gsm8k", "gsm8k_kvzip", "squad", "needle", "aime24", "aime25")
+EXTRA_TITLES = {
+    "gsm8k": "GSM8K",
+    "gsm8k_kvzip": "GSM8K (KVzip split)",
+    "squad": "SQuAD v1.1",
+    "aime24": "AIME 2024",
+    "aime25": "AIME 2025",
+    "needle": "Needle-in-a-Haystack",
+}
+METHOD_NAMES = {
+    "ours_flat": "ours-flat",
+    "ours_pyramid": "ours-pyramid",
+    "ours_adakv": "ours-adakv",
+    "umax": "ours",
+    "umax_flat": "ours-flat",
+    "umax_pyramid": "ours-pyramid",
+    "qsa": "ours",
+}
 METHOD_ORDER = {
     name: index for index, name in enumerate(
-        ("no_prune", "ours", "ours-flat", "ours-pyramid", "snapkv", "kvzip", "triattention", "keydiff")
+        (
+            "no_prune",
+            "ours",
+            "ours-flat",
+            "ours-pyramid",
+            "ours-adakv",
+            "kvzap",
+            "snapkv",
+            "kvzip",
+            "triattention",
+            "keydiff",
+            "streamingllm",
+        )
     )
 }
 MODEL_NAMES = {"27b": "Qwen3.8-27B", "flashnext": "Qwen3.8-Flash-Next"}
@@ -66,7 +95,7 @@ def load_results(arguments):
             rows = payload["rows"]
         else:
             continue
-        if task not in (*SCBENCH_TASKS, "ruler_4096"):
+        if task not in (*SCBENCH_TASKS, "ruler_4096", *EXTRA_TASKS):
             raise SystemExit(f"unknown task in {path}: {task!r}")
         model = config.get("model_family")
         if model is None:
@@ -138,6 +167,9 @@ def make_csv(groups):
                 rows.append((f"scbench_{model}", method, p, 100 * score))
         for (method, p), values in groups.get((model, "ruler_4096"), {}).items():
             rows.append((f"ruler_4096_{model}", method, p, 100 * statistics.fmean(row["score"] for row in values)))
+        for task in EXTRA_TASKS:
+            for (method, p), values in groups.get((model, task), {}).items():
+                rows.append((f"{task}_{model}", method, p, 100 * task_score(task, values)))
     rows.sort(key=lambda row: (row[0], group_sort((row[1], row[2]))))
     output = io.StringIO(newline="")
     writer = csv.writer(output, lineterminator="\n")
@@ -180,7 +212,54 @@ def make_markdown(groups):
             )
         if ruler_rows:
             lines.extend(("### RULER-4096", "", markdown_table(("task", "method", "p", "accuracy (%)", "n"), ruler_rows), ""))
+        for task in EXTRA_TASKS:
+            grouped = groups.get((model, task))
+            if not grouped:
+                continue
+            extra_rows = [
+                (method, p_label(p), f"{100 * task_score(task, grouped[method, p]):.2f}", len(grouped[method, p]))
+                for method, p in sorted(grouped, key=group_sort)
+            ]
+            lines.extend((f"### {EXTRA_TITLES[task]}", "", markdown_table(("method", "p", "accuracy (%)", "n"), extra_rows), ""))
+            if task == "needle":
+                grid_rows = [
+                    (length, f"{depth:g}", method, p_label(p), f"{accuracy:.2f}", n)
+                    for method, p, length, depth, accuracy, n in needle_grid_rows(grouped)
+                ]
+                lines.extend((
+                    "#### Needle: context length x depth", "",
+                    markdown_table(("context tokens", "depth (%)", "method", "p", "accuracy (%)", "n"), grid_rows),
+                    "",
+                ))
     return "\n".join(lines).rstrip() + "\n"
+
+
+def needle_grid_rows(grouped):
+    """Only report observed length/depth combinations; never fill missing cells."""
+    output = []
+    for method_p in sorted(grouped, key=group_sort):
+        method, p = method_p
+        grid = defaultdict(list)
+        for row in grouped[method_p]:
+            try:
+                length = int(row["needle_context_length"])
+                depth = float(row["needle_depth_percent"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError("needle rows require context length and depth metadata") from error
+            grid[length, depth].append(row["score"])
+        for (length, depth), scores in sorted(grid.items()):
+            output.append((method, p, length, depth, 100 * statistics.fmean(scores), len(scores)))
+    return output
+
+
+def make_needle_csv(groups):
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(("model", "method", "p", "context_length", "depth_percent", "accuracy", "n"))
+    for model in MODEL_NAMES:
+        for method, p, length, depth, accuracy, n in needle_grid_rows(groups.get((model, "needle"), {})):
+            writer.writerow((model, method, p_label(p), length, f"{depth:g}", f"{accuracy:.6f}", n))
+    return output.getvalue()
 
 
 def write_or_print(content, destination, label):
@@ -197,12 +276,15 @@ def main():
     parser.add_argument("inputs", nargs="+")
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--markdown", type=Path)
+    parser.add_argument("--needle-csv", type=Path)
     args = parser.parse_args()
     groups = result_groups(load_results(args.inputs))
     write_or_print(make_csv(groups), args.csv, "CSV")
     if args.csv is None and args.markdown is None:
         print()
     write_or_print(make_markdown(groups), args.markdown, "Markdown")
+    if args.needle_csv is not None:
+        write_or_print(make_needle_csv(groups), args.needle_csv, "Needle grid CSV")
 
 
 if __name__ == "__main__":

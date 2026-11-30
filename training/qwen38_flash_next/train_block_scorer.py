@@ -23,9 +23,11 @@ def parse_args():
     parser.add_argument("--window", type=int, default=6)
     parser.add_argument("--tokens-per-doc", type=int, default=500)
     parser.add_argument("--hidden", type=int, default=64)
-    parser.add_argument("--epochs", type=int, default=8)
-    parser.add_argument("--batch-size", type=int, default=8192)
+    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--batch-size", type=int, default=4096)
     parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda")
     return parser.parse_args()
@@ -38,27 +40,17 @@ def previous_layers(fi, window):
     ][-window:]
 
 
-def age_features(n):
-    position = np.arange(n, dtype=np.float32)
-    length = np.float32(n)
-    return np.stack(
-        (
-            position / length,
-            (length - position) / length,
-            np.log1p(length - position) / np.log1p(length),
-        ),
-        axis=1,
-    )
-
-
 def build_x(doc, fi, window):
-    feats = doc["feats"][previous_layers(fi, window)]
-    n = doc["n"]
-    signals = feats.transpose(1, 0, 2, 3).reshape(n, -1)
-    tokens = np.concatenate(
-        (signals.astype(np.float32), age_features(n)), axis=1
+    raw = doc["feats"][previous_layers(fi, window)].astype(np.float32)
+    clamped = np.stack(
+        (
+            np.clip(raw[..., 0], 0.0, 1.0),
+            np.minimum(raw[..., 1], 0.0),
+            np.maximum(raw[..., 2], 0.0),
+        ),
+        axis=-1,
     )
-    return tokens
+    return clamped.transpose(1, 0, 2, 3).reshape(doc["n"], -1)
 
 
 def load_docs(data, limit):
@@ -93,13 +85,13 @@ def load_docs(data, limit):
     return docs
 
 
-def sample_rows(docs, fi, kv, window, limit, seed):
+def sample_rows(docs, fi, kv, window, limit, seed, include_all=False):
     rng = np.random.default_rng(seed + fi)
     train_x, train_y, val = [], [], []
     for doc in docs:
         x = build_x(doc, fi, window)[doc["prefix"]:]
         y = doc["label"][fi, kv, doc["prefix"]:]
-        if doc["index"] % 10 == 0:
+        if not include_all and doc["index"] % 10 == 0:
             val.append((x, y))
             continue
         if limit and len(y) > limit:
@@ -154,7 +146,9 @@ def train_layer(x, y, val, args, fi):
     val = [((values - mean) / std, label) for values, label in val]
     device = torch.device(args.device)
     model = MLP(x.shape[-1], args.hidden).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=args.lr, weight_decay=args.weight_decay
+    )
     loss_fn = torch.nn.BCEWithLogitsLoss()
     x_tensor = torch.from_numpy(x)
     y_tensor = torch.from_numpy(y)
@@ -171,6 +165,7 @@ def train_layer(x, y, val, args, fi):
             token_logits = model(batch_x).squeeze(-1)
             loss = loss_fn(token_logits, batch_y)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             optimizer.step()
             total += loss.detach().item() * len(index)
         print(
@@ -178,8 +173,9 @@ def train_layer(x, y, val, args, fi):
             f"loss={total / len(x_tensor):.7f}",
             flush=True,
         )
-    metrics = topk_metrics(model, val, device)
-    print(f"VALID layer={FULL_LAYERS[fi]} {json.dumps(metrics)}", flush=True)
+    metrics = topk_metrics(model, val, device) if val else {}
+    if metrics:
+        print(f"VALID layer={FULL_LAYERS[fi]} {json.dumps(metrics)}", flush=True)
     return mean, std, model, metrics
 
 
@@ -198,9 +194,12 @@ def main():
     reports = {}
     for fi in range(len(FULL_LAYERS)):
         for kv in range(NUM_KV_HEADS):
-            x, y, val = sample_rows(docs, fi, kv, args.window, args.tokens_per_doc, args.seed)
-            print(f"HEAD layer={FULL_LAYERS[fi]} kv={kv}", flush=True)
-            mean, std, model, metrics = train_layer(x, y, val, args, fi)
+            x_tr, y_tr, val = sample_rows(docs, fi, kv, args.window, args.tokens_per_doc, args.seed, include_all=False)
+            print(f"HEAD layer={FULL_LAYERS[fi]} kv={kv} val_fit", flush=True)
+            _, _, _, metrics = train_layer(x_tr, y_tr, val, args, fi)
+            x_full, y_full, _ = sample_rows(docs, fi, kv, args.window, args.tokens_per_doc, args.seed, include_all=True)
+            print(f"HEAD layer={FULL_LAYERS[fi]} kv={kv} full_fit", flush=True)
+            mean, std, model, _ = train_layer(x_full, y_full, [], args, fi)
             prefix = f"{KIND}__full__L{fi}__kv{kv}__"
             store[prefix + "mu"] = mean
             store[prefix + "sd"] = std
@@ -216,10 +215,11 @@ def main():
         "arch": "mlp",
         "kind": KIND,
         "signals": list(SIGNALS),
+        "uses_age_feats": False,
         "block_size": QSA_BLOCK_SIZE,
         "input_unit": "token",
-        "selection_unit": "token",
-        "head_merge": "max of per-KV-head predictions for the shared QSA token list",
+        "selection_unit": "qsa_block_mean",
+        "head_merge": "max of per-KV-head predictions for the shared QSA block list",
         "label": LABEL,
         "loss": "bce",
         "window": args.window,

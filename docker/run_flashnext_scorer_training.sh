@@ -90,6 +90,15 @@ run env VLLM_PLUGINS=qwen38next_kvc python "$training/record_qsa.py" \
 # 3. per-(layer, KV head) token MLPs (the same document limit, in corpus order)
 run env VLLM_PLUGINS= python "$training/train_block_scorer.py" \
     --data "$records" --out "$scorer" ${limit_args[@]+"${limit_args[@]}"}
+if ((!dry_run)); then
+    python - "$scorer" <<'PY'
+import json, sys
+import numpy as np
+with np.load(sys.argv[1]) as source:
+    meta = json.loads(str(source["meta_json"]))
+assert meta.get("kind") == "sparse_loo_token" and not meta.get("uses_age_feats", False), meta
+PY
+fi
 # 4. token-weighted output gates for per-layer block budgets
 run python "$training/gate_table.py" \
     --records "$records" --out "$gate_out" --model "$KVC_MODEL" ${limit_args[@]+"${limit_args[@]}"}

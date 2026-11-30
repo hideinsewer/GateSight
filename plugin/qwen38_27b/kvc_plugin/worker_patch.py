@@ -14,6 +14,7 @@ from .scorer import (
     LINEAR_LAYERS,
     budget_layers,
     is_score_budget,
+    kvzap_chunk_scores,
     score_budget_layers,
     validate_fork,
     parse_kvc,
@@ -53,7 +54,7 @@ def _new_session(state, block_ids):
         **{name: state[name] for name in ("n", "prot", "p", "budget")},
         "K_layers": list(state["K_layers"]), "E_layers": list(state["E_layers"]),
         "block_ids": block_ids, "gdn": {}, "probe_scores": {},
-        "probe_seconds": {"snapkv": 0.0, "kvzip": 0.0}, "kvzip_coverage": None,
+        "probe_seconds": {"snapkv": 0.0, "kvzip": 0.0, "kvzap": 0.0}, "kvzip_coverage": None,
     }
 
 
@@ -509,21 +510,18 @@ def probe_chunk_scores(query, cached_keys, new_keys, start, n, tile=128):
     grouped = query.reshape(count, kv_heads, 6, 256).permute(1, 2, 0, 3)
     for lo in range(0, count, tile):
         hi = min(count, lo + tile)
-        rows = torch.arange(start + lo, start + hi, device=query.device)
-        active_local = rows >= n - 32
-        if not active_local.any():
+        act_lo = max(lo, n - 32 - start)
+        if act_lo >= hi:
             continue
-        t = hi - lo
+        t = hi - act_lo
         vis_hi = start + hi
         logits = torch.matmul(
-            grouped[:, :, lo:hi], keys[:, :vis_hi].transpose(-2, -1)[:, None]
+            grouped[:, :, act_lo:hi], keys[:, :vis_hi].transpose(-2, -1)[:, None]
         ).float() / 16.0
         tri = torch.ones(t, t, dtype=torch.bool, device=query.device).triu(1)
-        logits[..., start + lo :].masked_fill_(tri[None, None], -torch.inf)
+        logits[..., start + act_lo : vis_hi].masked_fill_(tri[None, None], -torch.inf)
         probs = torch.softmax(logits, dim=-1)
-        snap[:, :vis_hi].add_(
-            probs[:, :, active_local].sum(2).reshape(heads, vis_hi)
-        )
+        snap[:, :vis_hi].add_(probs.sum(2).reshape(heads, vis_hi))
     return snap
 
 
@@ -606,9 +604,10 @@ def _probe_attention(layer, fi, gid, query, key):
                 q, cached, k_new, start, state["n"], tile=128
             )
             torch.cuda.synchronize()
-            state.setdefault("_probe_seconds", {"snapkv": 0.0})[
-                "snapkv"
-            ] += time.perf_counter() - started
+            probe_sec = state.setdefault("_probe_seconds", {})
+            probe_sec["snapkv"] = probe_sec.get("snapkv", 0.0) + (
+                time.perf_counter() - started
+            )
             visible = start + count
             raw = state.setdefault("_probe_snap", {})
             raw.setdefault(fi, torch.zeros((query_heads, state["n"]), device=q.device))[
@@ -651,6 +650,54 @@ def _probe_attention(layer, fi, gid, query, key):
 
 
 @torch.no_grad()
+def _probe_kvzap(fi, args, kwargs):
+    ctx = _CTX
+    if ctx is None or not ctx.get("has_kvzap_prefill") or not ctx["prefill_segments"]:
+        return
+    hidden = kwargs.get("hidden_states") if kwargs else None
+    if hidden is None:
+        tensors = [a for a in args if torch.is_tensor(a) and a.is_floating_point()]
+        assert len(tensors) == 1, (
+            f"kvc kvzap expected 1 floating tensor in self_attn args, got {[t.shape for t in tensors]}"
+        )
+        hidden = tensors[0]
+    if hidden.dim() == 3 and hidden.shape[0] == 1:
+        hidden = hidden[0]
+    expected_tokens = sum(count for _, _, _, count in ctx["prefill_segments"])
+    if hidden.shape[0] != expected_tokens:
+        return
+    rank, size = _tp_info()
+    local_kv = 4 // size
+    head_start = rank * local_kv
+    states = _worker_states(ctx["runner"])
+    for offset, req_id, start, count in ctx["prefill_segments"]:
+        state = states.get(req_id)
+        probe = state.get("probe") if state is not None else None
+        if not isinstance(probe, list) or "kvzap" not in probe or start >= state["n"]:
+            continue
+        count = min(count, state["n"] - start)
+        if count <= 0:
+            continue
+        h_seg = hidden[offset : offset + count]
+        torch.cuda.synchronize()
+        started = time.perf_counter()
+        sc = kvzap_chunk_scores(h_seg, fi, head_start=head_start, num_kv_heads=local_kv)
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - started
+        probe_sec = state.setdefault("_probe_seconds", {})
+        probe_sec["kvzap"] = probe_sec.get("kvzap", 0.0) + elapsed
+        buf = state.setdefault("_probe_kvzap", {})
+        dst = buf.get(fi)
+        if dst is None:
+            dst = buf[fi] = torch.empty(
+                (state["n"], local_kv), dtype=torch.float32, device=h_seg.device
+            )
+            state.setdefault("_kvzap_seen", np.zeros((16, state["n"]), dtype=np.bool_))
+        dst[start : start + count].copy_(sc)
+        state["_kvzap_seen"][fi, start : start + count] = True
+
+
+@torch.no_grad()
 def _finalize_probe_scores(state):
     probe = state.get("probe")
     if not isinstance(probe, list):
@@ -660,9 +707,16 @@ def _finalize_probe_scores(state):
         assert sorted(state.get("_probe_snap", {})) == list(range(16))
         raw = torch.stack([state["_probe_snap"][fi] for fi in range(16)])
         session["probe_scores"]["snapkv_qa"] = snapkv_pool_scores(raw).cpu().numpy()
+    if "kvzap" in probe:
+        seen = state.get("_kvzap_seen")
+        assert seen is not None and np.all(seen), "incomplete kvzap prefill capture"
+        assert sorted(state.get("_probe_kvzap", {})) == list(range(16))
+        session["probe_scores"]["kvzap"] = torch.stack(
+            [state["_probe_kvzap"][fi] for fi in range(16)]
+        ).cpu().numpy()
     for name, seconds in state.get("_probe_seconds", {}).items():
-        session["probe_seconds"][name] += seconds
-    for name in ("_probe_snap", "_probe_seconds"):
+        session["probe_seconds"][name] = session["probe_seconds"].get(name, 0.0) + seconds
+    for name in ("_probe_snap", "_probe_kvzap", "_kvzap_seen", "_probe_seconds"):
         state.pop(name, None)
 
 
@@ -817,7 +871,6 @@ def fork_session_worker(worker, parent_key, forks):
 @torch.no_grad()
 def _compact_request(runner, req_id, state):
     torch.cuda.synchronize()
-    score_started = time.perf_counter()
     if "feats" not in state:
         raise RuntimeError(f"kvc request {req_id} has no recorded GDN features")
     missing = np.argwhere(~state["seen"])
@@ -828,6 +881,7 @@ def _compact_request(runner, req_id, state):
         )
     layers = _full_attention_layers(runner)
     _finalize_probe_scores(state)
+    score_started = time.perf_counter()
     first_kv = layers[0][1].kv_cache
     if isinstance(first_kv, (list, tuple)):
         raise RuntimeError("kvc expected an attention KV tensor, got state tensors")
@@ -1063,6 +1117,27 @@ def patch_worker() -> None:
 
             layer.forward = types.MethodType(attention_forward, layer)
             layer._kvc_probe_wrapped = True
+        model = getattr(self, "model", None)
+        if model is not None and hasattr(model, "named_modules"):
+            attn_modules = {}
+            for mod_name, mod in model.named_modules():
+                m_attn = re.search(r"(?:^|\.)layers\.(\d+)\.self_attn$", mod_name)
+                if m_attn is not None and int(m_attn.group(1)) in FULL_LAYERS:
+                    attn_modules[int(m_attn.group(1))] = mod
+            if attn_modules:
+                assert sorted(attn_modules) == FULL_LAYERS, (
+                    f"kvc expected 16 self_attn modules, got {sorted(attn_modules)}"
+                )
+                for fi, layer_index in enumerate(FULL_LAYERS):
+                    mod = attn_modules[layer_index]
+                    if getattr(mod, "_kvc_kvzap_hooked", False):
+                        continue
+
+                    def kvzap_pre_hook(_mod, args, kwargs, _fi=fi):
+                        _probe_kvzap(_fi, args, kwargs)
+
+                    mod.register_forward_pre_hook(kvzap_pre_hook, with_kwargs=True)
+                    mod._kvc_kvzap_hooked = True
         return result
 
     def prepare(self, scheduler_output, num_scheduled_tokens):
@@ -1126,6 +1201,14 @@ def patch_worker() -> None:
                     has_kvc_prefill = True
                 prefill_offset += int(scheduled[i])
 
+        has_kvzap_prefill = any(
+            states.get(req_id) is not None
+            and isinstance(states[req_id].get("probe"), list)
+            and "kvzap" in states[req_id]["probe"]
+            and computed[i] < states[req_id]["n"]
+            for i, req_id in enumerate(req_ids)
+        )
+
         e_req = e_req_layers.min(axis=0)
         has_compacted = bool(e_req_layers.any())
         e_req_cpu = torch.as_tensor(e_req, dtype=torch.int32)
@@ -1168,6 +1251,7 @@ def patch_worker() -> None:
             "boundaries": boundaries,
             "prefill_segments": prefill_segments,
             "has_kvc_prefill": has_kvc_prefill,
+            "has_kvzap_prefill": has_kvzap_prefill,
             "reduced_seq_lens": reduced_seq_lens,
             "reduced_seq_lens_layers": reduced_seq_lens_layers,
         }

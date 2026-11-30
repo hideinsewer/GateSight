@@ -8,6 +8,8 @@ CACHE_NAME = "models--Qwen--Qwen3.8-Flash-Next-FP8"
 
 
 def checkpoint_identity(model):
+    if str(model) == MODEL_ID:
+        return MODEL_ID
     path = Path(model)
     if path.name == REPO_NAME or CACHE_NAME in path.parts:
         return MODEL_ID

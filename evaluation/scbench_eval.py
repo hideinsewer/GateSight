@@ -9,9 +9,12 @@ from collections import defaultdict
 from pathlib import Path
 
 from dataset_fetch import load_scbench
-from paths import CONFIGS, MODELS, RESULTS, artifact_state, recorded, save_json
+from extra_benchmarks import (
+    EXTRA_TASKS, add_extra_arguments, load_extra_examples, prepare_extra_example,
+)
+from paths import CONFIGS, DATA, MODELS, RESULTS, artifact_state, recorded, save_json
 from model_limits import GENERATION_RESERVE, default_max_input, model_max_positions
-from scbench_metrics import score_lenient, score_one, score_summary
+from scbench_metrics import SCORING_VERSION, score_lenient, score_one, score_summary
 from scbench_tasks import (
     TASKS,
     build_scdq_prompts,
@@ -20,6 +23,8 @@ from scbench_tasks import (
     max_new_tokens,
     needle_index,
 )
+
+assert SCORING_VERSION == "scbench-local-v2"
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
@@ -33,6 +38,7 @@ os.environ.setdefault("KVC_STATS_KEYS", "1")
 os.environ.setdefault("KVC_SCORER_PATH", str(CONFIGS / "qwen38_27b/mlp_scorers_umax.npz"))
 os.environ.setdefault("KVC_GATE_PATH", str(CONFIGS / "qwen38_27b/gate_heads.json"))
 os.environ.setdefault("KVC_TRI_STATS", str(CONFIGS / "qwen38_27b/tri_stats.npz"))
+os.environ.setdefault("KVC_KVZAP_PATH", str(CONFIGS / "qwen38_27b/kvzap_mlp.npz"))
 
 import sys
 if sys.path and os.path.abspath(sys.path[0]) == os.path.dirname(os.path.abspath(__file__)):
@@ -164,17 +170,18 @@ def summarize(rows, task):
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--task", required=True, choices=sorted(TASKS))
+    parser.add_argument("--task", required=True, choices=sorted((*TASKS, *EXTRA_TASKS)))
     parser.add_argument("--n-contexts", type=int, default=8)
     parser.add_argument("--budgets", nargs="+", type=float, default=[0.1, 0.2, 0.5])
     parser.add_argument("--methods", nargs="+",
-                        choices=("ours", "ours_flat", "ours_pyramid", "snapkv", "kvzip", "triattention", "keydiff"),
+                        choices=("ours", "ours_flat", "ours_pyramid", "ours_adakv", "snapkv", "kvzip", "kvzap", "triattention", "keydiff"),
                         default=["ours", "snapkv", "triattention", "kvzip", "keydiff"],
-                        help="ours uses gate-proportional layer budgets; ours_flat and ours_pyramid use flat and PyramidKV budgets")
+                        help="ours uses gate-proportional layer budgets; ours_flat, ours_pyramid and ours_adakv use flat, PyramidKV and Ada-KV budgets")
     parser.add_argument("--max-input", type=int, default=None,
                         help="context tokens accepted; default = the model's max_position_embeddings minus 2048")
     parser.add_argument("--out")
     parser.add_argument("--resume", action="store_true")
+    add_extra_arguments(parser)
     return parser.parse_args()
 
 
@@ -198,12 +205,18 @@ def main():
     plugin_path = os.path.abspath(kvc_plugin.__file__)
     print(f"KVC_PLUGIN {plugin_path}", flush=True)
     assert Path(plugin_path).resolve().parent.name == "kvc_plugin"
+    if "kvzap" in args.methods:
+        kvzap_path = os.environ["KVC_KVZAP_PATH"]
+        assert Path(kvzap_path).is_file(), (
+            f"missing KVzap scorer {kvzap_path!r}; train it via training/qwen38_27b/train_kvzap.py"
+        )
     out = Path(args.out or RESULTS / "qwen38_27b" / f"{args.task}.json")
     config = {
         "task": args.task,
         "n_contexts": args.n_contexts,
         "budgets": args.budgets,
         "methods": args.methods,
+        "scoring_version": "scbench-local-v2",
         "max_input": args.max_input,
         "model": recorded(MODEL),
         "model_family": "27b",
@@ -212,22 +225,28 @@ def main():
             scorer=os.environ["KVC_SCORER_PATH"],
             gate=os.environ["KVC_GATE_PATH"],
             tri_stats=os.environ["KVC_TRI_STATS"],
+            **({"kvzap": os.environ["KVC_KVZAP_PATH"]} if "kvzap" in args.methods else {}),
         ),
         "budget_rule": {
             "ours": "lpow1.0",
             "kvzip": "kvzip_global",
+            "kvzap": "kvzip_global",
             "others": "flat",
             "ours_flat": "flat",
             "ours_pyramid": "pyramid",
+            "ours_adakv": "adakv",
         },
         "session": True,
         "fork": True,
     }
+    extra_examples = None
+    if args.task in ("gsm8k", "gsm8k_kvzip", "squad", "needle"):
+        extra_examples, config["extra_benchmark"] = load_extra_examples(args, DATA)
     if out.exists():
         if not args.resume:
             raise FileExistsError(f"{out} exists; pass --resume")
         payload = json.loads(out.read_text())
-        ignore = ("methods", "budget_rule")
+        ignore = ("methods", "budget_rule", "scoring_version")
         stored = {k: v for k, v in payload["config"].items() if k not in ignore}
         mine = {k: v for k, v in config.items() if k not in ignore}
         if stored != mine:
@@ -240,14 +259,17 @@ def main():
         for row in payload["rows"]
     }
     repo_needles = {}
-    load_n = (
-        0
-        if args.task in ("scbench_repoqa", "scbench_repoqa_and_kv")
-        else args.n_contexts
-    )
-    loaded = load_scbench(args.task, load_n)
-    repo_needles = needle_index(args.task, loaded)
-    examples = loaded if args.n_contexts == 0 else loaded[: args.n_contexts]
+    if args.task in EXTRA_TASKS:
+        examples = extra_examples
+    else:
+        load_n = (
+            0
+            if args.task in ("scbench_repoqa", "scbench_repoqa_and_kv")
+            else args.n_contexts
+        )
+        loaded = load_scbench(args.task, load_n)
+        repo_needles = needle_index(args.task, loaded)
+        examples = loaded if args.n_contexts == 0 else loaded[: args.n_contexts]
     llm = LLM(
         model=MODEL,
         dtype="bfloat16",
@@ -276,6 +298,13 @@ def main():
     prepared = []
     truncated_contexts = {}
     for example in examples:
+        if args.task in EXTRA_TASKS:
+            ctx_ids, query_data, prot = prepare_extra_example(
+                example, args.task, tok, args.max_input, block_size=1
+            )
+            truncated_contexts[len(prepared)] = False
+            prepared.append((example, ctx_ids, query_data, prot))
+            continue
         prompts, labels, turn_tasks = build_scdq_prompts(example, args.task, tok)
         ctx_ids, checked_prefix_ids, truncated = context_tokens(
             tok,
@@ -352,6 +381,8 @@ def main():
             "via_fork": via_fork,
             "K_layers": list(stats["K_layers"]),
         }
+        if args.task in EXTRA_TASKS:
+            row.update(example["metadata"])
         if primary_prediction is not None:
             row["primary_prediction"] = primary_prediction
         if gather_seconds is not None:
@@ -377,7 +408,7 @@ def main():
         parent = f"t12:{args.task}:{context_index}:parent"
         live = set()
         try:
-            probe = ["snapkv"] if "snapkv" in args.methods else []
+            probe = [name for name in ("snapkv", "kvzap") if name in args.methods]
             create_cfg = {
                 "compact_at": n,
                 "p": 1.0,
@@ -412,6 +443,7 @@ def main():
                 ("ours", "lpow1.0"),
                 ("ours_flat", "flat"),
                 ("ours_pyramid", "pyramid"),
+                ("ours_adakv", "adakv"),
             ):
                 if method not in args.methods:
                     continue
@@ -468,8 +500,14 @@ def main():
                     s = e
                 assert s == n
 
-            method_map = {"snapkv": "snapkv_qa", "kvzip": "kvzip", "triattention": "triattention", "keydiff": "keydiff"}
-            for method in (name for name in ("snapkv", "kvzip", "triattention", "keydiff") if name in args.methods):
+            method_map = {
+                "snapkv": "snapkv_qa",
+                "kvzip": "kvzip",
+                "kvzap": "kvzap",
+                "triattention": "triattention",
+                "keydiff": "keydiff",
+            }
+            for method in (name for name in ("snapkv", "kvzap", "kvzip", "triattention", "keydiff") if name in args.methods):
                 for p in args.budgets:
                     missing = [
                         query_index
@@ -487,7 +525,7 @@ def main():
                             "key": session_key,
                             "p": p,
                             "budget": (
-                                "kvzip_global" if method == "kvzip" else "flat"
+                                "kvzip_global" if method in ("kvzip", "kvzap") else "flat"
                             ),
                             "method": method_map[method],
                         }],

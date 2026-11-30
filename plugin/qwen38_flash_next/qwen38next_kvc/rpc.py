@@ -42,15 +42,26 @@ def fork_scores(worker, session_key, include_kvzip):
     session = WORKER_SESSIONS.get(session_key)
     if session is None:
         return None
-    scores = session["probe_scores"].get("kvzip") if include_kvzip else None
-    if torch.is_tensor(scores):
-        scores = scores.float().cpu().numpy()
+    if isinstance(include_kvzip, (list, tuple, set)):
+        wanted = tuple(include_kvzip)
+    elif include_kvzip:
+        wanted = ("kvzip",)
+    else:
+        wanted = ()
+    global_scores = {}
+    for name in wanted:
+        arr = session["probe_scores"].get(name)
+        if torch.is_tensor(arr):
+            arr = arr.float().cpu().numpy()
+        global_scores[name] = arr
+    scores = global_scores.get("kvzip") if "kvzip" in wanted else None
     coverage = session.get("kvzip_coverage")
     return {
         "ready": bool(session["recurrent"]),
         "methods": list(session["probe_scores"]),
         "kvzip_covered": coverage is not None and bool(np.all(coverage == 1)),
         "kvzip_scores": scores,
+        "global_scores": global_scores,
     }
 
 

@@ -7,7 +7,16 @@ import numpy as np
 import torch
 
 from . import SESSIONS
-from .scorer import FULL_LAYERS, LINEAR_LAYERS, QSA_BLOCK_SIZE, budget_layers, kvzip_global_budget, select_keep
+from .scorer import (
+    FULL_LAYERS,
+    LINEAR_LAYERS,
+    QSA_BLOCK_SIZE,
+    budget_layers,
+    is_score_budget_qsa,
+    kvzip_global_budget,
+    score_budget_layers_qsa,
+    select_keep,
+)
 
 WORKER_SESSIONS = {}
 _FULL_INDEX = {layer: i for i, layer in enumerate(FULL_LAYERS)}
@@ -134,25 +143,6 @@ def gather_qsa_blocks(kv, row_src, keep_blocks, row_dst, states_per_page):
     kv[dst_pages, dst_offsets, 0, :] = values
 
 
-@torch.no_grad()
-def regroup_qsa(indexer, raw_keys, positions, keep, row_dst):
-    """Rebuild summaries in the compacted main-KV order, with original RoPE positions."""
-    from vllm.models.qwen4_exp.nvidia.indexer_qsa import apply_qsa_rope
-
-    kv = indexer.compressed_key_cache.kv_cache
-    kept = torch.as_tensor(keep, dtype=torch.long, device=raw_keys.device)
-    assert len(kept) % QSA_BLOCK_SIZE == 0
-    assert torch.all(kept[1:] > kept[:-1])
-    groups = raw_keys.index_select(0, kept).to(kv.device).reshape(-1, QSA_BLOCK_SIZE, raw_keys.shape[-1])
-    pooled = groups.float().mean(1).to(groups.dtype)
-    first_positions = positions.index_select(-1, kept[::QSA_BLOCK_SIZE]).to(kv.device)
-    keys = indexer.k_layernorm(pooled).unsqueeze(1)
-    keys = apply_qsa_rope(indexer.rotary_emb, first_positions, keys)
-    slots = torch.arange(len(keys), device=kv.device)
-    pages = torch.as_tensor(row_dst, dtype=torch.long, device=kv.device)
-    kv[pages[slots // kv.shape[1]], slots % kv.shape[1], 0] = keys[:, 0]
-
-
 def _page_count(tokens, block_size):
     return (tokens + block_size - 1) // block_size
 
@@ -175,13 +165,18 @@ def fork_session(llm, manager, parent_key, forks):
     assert all(isinstance(key, str) and key for key in keys)
     assert len(set(keys)) == len(keys)
     assert all(key not in SESSIONS for key in keys)
-    need_scores = any(fork.get("budget") == "kvzip_global" for fork in forks)
+    score_methods = sorted({
+        "paper_transfer" if fork["method"] == "ours" else fork["method"]
+        for fork in forks
+        if is_score_budget_qsa(fork.get("budget", "flat"))
+    })
+    need_scores = True if score_methods == ["kvzip"] else (score_methods if score_methods else False)
     replies = llm.collective_rpc(fork_scores, args=(parent_key, need_scores))
     assert replies and all(reply is not None and reply["ready"] for reply in replies)
     prepared = []
     for fork in forks:
-        method = fork["method"]
-        assert method in ("paper_transfer", "snapkv", "triattention", "keydiff", "kvzip")
+        method = "paper_transfer" if fork["method"] == "ours" else fork["method"]
+        assert method in ("paper_transfer", "snapkv", "triattention", "keydiff", "kvzip", "kvzap")
         if any(method not in reply["methods"] for reply in replies):
             raise KeyError(f"missing qwen38next probe scores {method!r}")
         if method == "kvzip":
@@ -194,11 +189,17 @@ def fork_session(llm, manager, parent_key, forks):
         if method == "keydiff":
             assert budget == "flat"
         gate_path = fork.get("gate_path")
-        if budget == "kvzip_global":
-            assert method == "kvzip"
-            scores = replies[0]["kvzip_scores"]
-            assert all(np.array_equal(scores, reply["kvzip_scores"]) for reply in replies)
-            k_layers, e_layers = kvzip_global_budget(scores, parent["n"], parent["prot"], p)
+        if is_score_budget_qsa(budget):
+            if budget == "kvzip_global":
+                assert method in ("kvzip", "kvzap")
+            def _extract(reply):
+                if "global_scores" in reply and method in reply["global_scores"]:
+                    return reply["global_scores"][method]
+                return reply["kvzip_scores"]
+            scores = _extract(replies[0])
+            assert scores is not None
+            assert all(np.array_equal(scores, _extract(reply)) for reply in replies)
+            k_layers, e_layers = score_budget_layers_qsa(budget, scores, parent["n"], parent["prot"], p)
         else:
             k_layers, e_layers = budget_layers(parent["n"], parent["prot"], p, budget, gate_path)
         prepared.append(dict(
@@ -299,10 +300,7 @@ def fork_session_worker(worker, parent_key, forks):
                     else:
                         states_per_page = layer.kv_cache.shape[1]
                         assert size == states_per_page * QSA_BLOCK_SIZE
-                        if keep_blocks[fi] is None:
-                            regroup_qsa(main[1].indexer, parent["index_keys"][fi], parent["index_positions"], keep[fi], destination)
-                        else:
-                            gather_qsa_blocks(layer.kv_cache, source, keep_blocks[fi], destination, states_per_page)
+                        gather_qsa_blocks(layer.kv_cache, source, keep_blocks[fi], destination, states_per_page)
                         compressed_pages.append(len(destination))
             if runner.device.type == "cuda":
                 torch.cuda.synchronize(runner.device)

@@ -11,20 +11,17 @@ from . import SESSIONS
 
 _REPO_CONFIG = Path(__file__).resolve().parents[3] / "configs/qwen38_27b"
 _REPO_SCORER = _REPO_CONFIG / "mlp_scorers_umax.npz"
+_REPO_KVZAP = _REPO_CONFIG / "kvzap_mlp.npz"
 _REPO_GATE = _REPO_CONFIG / "gate_heads.json"
-SCORER_PATH = os.environ.get(
-    "KVC_SCORER_PATH",
-    str(_REPO_SCORER),
-)
-GATE_PATH = os.environ.get(
-    "KVC_GATE_PATH",
-    str(_REPO_GATE),
-)
-KIND = "free3_age"
+SCORER_PATH = os.environ.get("KVC_SCORER_PATH", str(_REPO_SCORER))
+KVZAP_PATH = os.environ.get("KVC_KVZAP_PATH", str(_REPO_KVZAP))
+GATE_PATH = os.environ.get("KVC_GATE_PATH", str(_REPO_GATE))
+KIND = "free3"
 LINEAR_LAYERS = [i for i in range(64) if i % 4 != 3]
 FULL_LAYERS = list(range(3, 64, 4))
 _SCORERS = {}
 _STACKED = {}
+_KVZAP = {}
 _GATE_KV = None
 
 
@@ -33,11 +30,34 @@ def context_hash(prompt_token_ids, n):
     return hashlib.sha256(tokens.tobytes()).hexdigest()
 
 
-def age_feats(n):
-    p = np.arange(n, dtype=np.float32)
-    return np.stack(
-        [p / n, (n - p) / n, np.log1p(n - p) / np.log1p(n)], 1
-    )
+def build_X(feats, n, lin, full, fi, cols, window):
+    prev = [j for j, layer in enumerate(lin) if layer < full[fi]][-window:]
+    raw = feats[prev][..., cols].astype(np.float32)
+    if cols == [0, 1, 2]:
+        raw = np.stack(
+            (
+                np.clip(raw[..., 0], 0.0, 1.0),
+                np.minimum(raw[..., 1], 0.0),
+                np.maximum(raw[..., 2], 0.0),
+            ),
+            axis=-1,
+        )
+    return raw.transpose(1, 0, 2, 3).reshape(n, -1)
+
+
+def build_X_gpu(feats, n, lin, full, fi, cols, window):
+    prev = [j for j, layer in enumerate(lin) if layer < full[fi]][-window:]
+    raw = feats[prev][..., cols].float()
+    if cols == [0, 1, 2]:
+        raw = torch.stack(
+            (
+                raw[..., 0].clamp(0.0, 1.0),
+                raw[..., 1].clamp(max=0.0),
+                raw[..., 2].clamp(min=0.0),
+            ),
+            dim=-1,
+        )
+    return raw.permute(1, 0, 2, 3).reshape(n, -1)
 
 
 def _load_scorer(path, device):
@@ -50,23 +70,34 @@ def _load_scorer(path, device):
             assert LINEAR_LAYERS == meta["linear_layers"]
             assert FULL_LAYERS == meta["full_layers"]
             assert meta["signals"] == ["beta", "g", "vnorm"]
+            assert not meta.get("uses_age_feats", False), (
+                f"{path} uses deprecated age_feats; retrain with pure GDN signals"
+            )
+            kind = meta.get("kind", KIND)
+            assert kind in ("free3", "pure_gdn_umax"), (
+                f"{path} uses incompatible kind {kind!r}; expected 'free3'"
+            )
+            window = int(meta["window"])
             params = []
             for fi in range(16):
+                expected_dim = len([layer for layer in LINEAR_LAYERS if layer < FULL_LAYERS[fi]][-window:]) * 48 * 3
                 row = []
                 for kv in range(4):
-                    prefix = f"{KIND}__full__L{fi}__kv{kv}__"
-                    row.append(
-                        {
-                            key: torch.as_tensor(
-                                npz[prefix + key],
-                                dtype=torch.float32,
-                                device=device,
-                            )
-                            for key in ("mu", "sd", "W1", "b1", "W2", "b2")
-                        }
+                    prefix = f"{kind}__full__L{fi}__kv{kv}__"
+                    entry = {
+                        key: torch.as_tensor(
+                            npz[prefix + key],
+                            dtype=torch.float32,
+                            device=device,
+                        )
+                        for key in ("mu", "sd", "W1", "b1", "W2", "b2")
+                    }
+                    assert entry["W1"].shape[1] == expected_dim, (
+                        f"{path} L{fi} kv{kv} input dim {entry['W1'].shape[1]} != pure-GDN {expected_dim}"
                     )
+                    row.append(entry)
                 params.append(row)
-        cached = _SCORERS[path] = (int(meta["window"]), device, params)
+        cached = _SCORERS[path] = (window, device, params)
     elif cached[1] != device:
         cached = _SCORERS[path] = (
             cached[0],
@@ -115,19 +146,28 @@ def _stacked_params(path, device, head_start, num_kv_heads):
 
 def scorer_scores(feats, n, device, path=SCORER_PATH, head_start=0, num_kv_heads=4):
     # The 16 x num_kv_heads MLPs run batched over layers and token chunks, with the scores
-    # copied to the host once.
+    # copied to the host once. Same arithmetic as scorer_scores_serial, kept as the reference.
     assert num_kv_heads in (1, 2, 4) and 0 <= head_start <= 4 - num_kv_heads
+    if os.environ.get("KVC_SCORER_CPU") == "1":
+        return scorer_scores_serial(feats, n, device, path, head_start, num_kv_heads)
     if not torch.is_tensor(feats):
         feats = torch.as_tensor(feats, device=device)
     index, valid, mu, sd, w1, b1, w2, b2 = _stacked_params(path, device, head_start, num_kv_heads)
-    age = torch.as_tensor(age_feats(n), dtype=torch.float32, device=feats.device)
     chunk = int(os.environ.get("KVC_SCORER_CHUNK", "8192"))
     out = torch.empty((16, n, num_kv_heads), dtype=torch.float32, device=feats.device)
     for start in range(0, n, chunk):
         end = min(start + chunk, n)
-        part = feats[:, start:end][index][..., [0, 1, 2]] * valid[:, :, None, None, None]
-        X = part.permute(0, 2, 1, 3, 4).reshape(16, end - start, -1).float()
-        X = torch.cat([X, age[start:end].expand(16, -1, -1)], -1)
+        raw = feats[:, start:end][index][..., [0, 1, 2]].float()
+        clamped = torch.stack(
+            (
+                raw[..., 0].clamp(0.0, 1.0),
+                raw[..., 1].clamp(max=0.0),
+                raw[..., 2].clamp(min=0.0),
+            ),
+            dim=-1,
+        )
+        part = clamped * valid[:, :, None, None, None]
+        X = part.permute(0, 2, 1, 3, 4).reshape(16, end - start, -1)
         # One batched matmul per KV head over all 16 layers: a head's arithmetic does not
         # depend on how many heads this rank holds, so TP slices match the full run bitwise.
         for k in range(num_kv_heads):
@@ -138,12 +178,114 @@ def scorer_scores(feats, n, device, path=SCORER_PATH, head_start=0, num_kv_heads
     return out.cpu().numpy()
 
 
-def kv_gate_scores(path, stat="mean", agg="max"):
+def scorer_scores_serial(feats, n, device, path=SCORER_PATH, head_start=0, num_kv_heads=4):
+    # Features contain all 48 GDN heads; each rank evaluates only its KV MLPs.
+    assert num_kv_heads in (1, 2, 4) and 0 <= head_start <= 4 - num_kv_heads
+    window, params = _load_scorer(path, device)
+    cpu = os.environ.get("KVC_SCORER_CPU") == "1"
+    if cpu:
+        if torch.is_tensor(feats):
+            feats = feats.cpu().numpy()
+        feats = feats.astype(np.float32)
+    elif not torch.is_tensor(feats):
+        feats = torch.as_tensor(feats, device=device)
+
+    out = []
+    for fi in range(16):
+        if cpu:
+            X = build_X(
+                feats, n, LINEAR_LAYERS, FULL_LAYERS, fi, [0, 1, 2], window
+            )
+            X = torch.as_tensor(X, dtype=torch.float32, device=device)
+        else:
+            X = build_X_gpu(
+                feats, n, LINEAR_LAYERS, FULL_LAYERS, fi, [0, 1, 2], window
+            )
+        scores = []
+        for kv in range(head_start, head_start + num_kv_heads):
+            P = params[fi][kv]
+            assert X.shape[1] == P["W1"].shape[1], (
+                f"feature/weight mismatch L{fi} kv{kv}: "
+                f"{X.shape[1]} vs {P['W1'].shape[1]}"
+            )
+            hidden = F.gelu(
+                F.linear((X - P["mu"]) / P["sd"], P["W1"], P["b1"])
+            )
+            scores.append(
+                torch.sigmoid(F.linear(hidden, P["W2"], P["b2"]))[:, 0]
+            )
+        out.append(torch.stack(scores, 1).cpu().numpy())
+    return np.stack(out).astype(np.float32, copy=False)
+
+
+def _load_kvzap(path, device):
+    device = torch.device(device)
+    resolved = path or os.environ.get("KVC_KVZAP_PATH") or KVZAP_PATH
+    cached = _KVZAP.get(resolved)
+    if cached is None:
+        with np.load(resolved) as npz:
+            meta = json.loads(str(npz["meta_json"]))
+            assert FULL_LAYERS == list(meta["full_layers"]), (
+                f"{resolved} full_layers {meta.get('full_layers')} != {FULL_LAYERS}"
+            )
+            layers = []
+            for fi in range(16):
+                if f"L{fi}__W1" in npz:
+                    w1 = torch.as_tensor(npz[f"L{fi}__W1"], dtype=torch.float32, device=device)
+                    b1 = torch.as_tensor(npz[f"L{fi}__b1"], dtype=torch.float32, device=device)
+                    w2 = torch.as_tensor(npz[f"L{fi}__W2"], dtype=torch.float32, device=device)
+                    b2 = torch.as_tensor(npz[f"L{fi}__b2"], dtype=torch.float32, device=device)
+                else:
+                    kind = meta.get("kind", "hs_kvzap")
+                    w1 = torch.as_tensor(npz[f"{kind}__full__L{fi}__kv0__W1"], dtype=torch.float32, device=device)
+                    b1 = torch.as_tensor(npz[f"{kind}__full__L{fi}__kv0__b1"], dtype=torch.float32, device=device)
+                    w2 = torch.stack([
+                        torch.as_tensor(npz[f"{kind}__full__L{fi}__kv{kv}__W2"], dtype=torch.float32, device=device).reshape(-1)
+                        for kv in range(4)
+                    ])
+                    b2 = torch.stack([
+                        torch.as_tensor(npz[f"{kind}__full__L{fi}__kv{kv}__b2"], dtype=torch.float32, device=device).reshape(())
+                        for kv in range(4)
+                    ])
+                assert w1.ndim == 2 and w1.shape[1] == 5120, f"unexpected KVzap W1 shape {tuple(w1.shape)}"
+                assert b1.shape == (w1.shape[0],), f"unexpected KVzap b1 shape {tuple(b1.shape)}"
+                assert w2.shape == (4, w1.shape[0]) and b2.shape == (4,), (
+                    f"unexpected KVzap W2/b2 shapes {tuple(w2.shape)} / {tuple(b2.shape)}"
+                )
+                layers.append((w1, b1, w2, b2))
+        cached = _KVZAP[resolved] = (device, layers)
+    elif cached[0] != device:
+        cached = _KVZAP[resolved] = (
+            device,
+            [tuple(t.to(device) for t in row) for row in cached[1]],
+        )
+    return cached[1]
+
+
+@torch.no_grad()
+def kvzap_chunk_scores(hidden, fi, path=None, head_start=0, num_kv_heads=4):
+    """Score post-input_layernorm hidden states ``[T, 5120]`` for full-attention layer ``fi``."""
+    assert 0 <= fi < 16
+    assert num_kv_heads in (1, 2, 4) and 0 <= head_start <= 4 - num_kv_heads
+    assert hidden.ndim == 2 and hidden.shape[1] == 5120, f"unexpected hidden shape {tuple(hidden.shape)}"
+    w1, b1, w2, b2 = _load_kvzap(path, hidden.device)[fi]
+    w2_local = w2[head_start : head_start + num_kv_heads]
+    b2_local = b2[head_start : head_start + num_kv_heads]
+    chunk = int(os.environ.get("KVC_SCORER_CHUNK", "8192"))
+    total = hidden.shape[0]
+    out = torch.empty((total, num_kv_heads), dtype=torch.float32, device=hidden.device)
+    for start in range(0, total, chunk):
+        end = min(start + chunk, total)
+        act = F.gelu(F.linear(hidden[start:end].float(), w1, b1))
+        out[start:end] = F.linear(act, w2_local, b2_local)
+    return out
+
+
+def kv_gate_scores(path, stat="mean"):
     with open(path) as source:
         g = np.asarray(json.load(source)["scores"][stat], dtype=np.float64)
     assert g.shape == (16, 24), f"unexpected gate score shape {g.shape}"
-    kv = g.reshape(16, 4, 6)
-    return kv.max(-1) if agg == "max" else kv.mean(-1)
+    return g.reshape(16, 4, 6).mean(-1)
 
 
 def _proportional_budget(target, weights, upper, lower):
@@ -329,19 +471,79 @@ def kvzip_global_budget(scores, n, prot, p):
     return K_layers, E_layers
 
 
+def adakv_layer_budget(scores, n, prot, p, alpha=0.2):
+    """Ada-KV allocation across layers with equal heads (block-table invariant).
+
+    Feng et al. (NeurIPS 2025, arXiv:2407.11550) print the Algorithm 2 safeguard
+    as alpha * adaptive + (1 - alpha) * uniform, but the official FFY0/AdaKV
+    AdaptiveSnapKVCluster uses budget = round(counts * (1 - floor_ratio) +
+    floor_capacity), with floor_capacity = floor_ratio * base_capacity.
+    Appendix A.3 ("a smaller alpha allows for more aggressive budget allocation")
+    agrees with the code: (1 - alpha) adaptively and alpha uniformly. We follow
+    the code with the paper's fixed alpha = 0.2, applied across layers while
+    keeping each layer's four heads equal. Alpha = 0 reduces to
+    kvzip_global_budget; alpha = 1 reduces to the flat allocation.
+    """
+    assert scores.shape == (16, n, 4), "adakv requires all four KV heads"
+    assert n > 0 and 0 <= prot <= n and 0 <= p <= 1
+    assert 0 <= alpha <= 1 and np.isfinite(alpha), f"invalid kvc adakv alpha: {alpha!r}"
+    body = scores[:, prot:n, :].astype(np.float64, copy=False).reshape(16, -1)
+    cap = n - prot
+    k_avg = int(round(p * cap))
+    target = 16 * k_avg
+    k_min = min(4, k_avg)
+    assert prot + k_avg >= 1, "kvc requires at least one retained token per layer"
+    assert 16 * k_min <= target <= 16 * cap, (target, cap)
+    B = 4 * target
+    flat = body.reshape(-1)
+    if B == 0:
+        counts = np.zeros(16, dtype=np.int64)
+    elif B >= flat.size:
+        counts = np.full(16, cap * 4, dtype=np.int64)
+    else:
+        idx = np.argpartition(-flat, B - 1)[:B]
+        counts = np.bincount(idx // body.shape[1], minlength=16).astype(np.int64)
+    quota = (1 - alpha) * counts / 4.0 + alpha * k_avg
+    k = _round_layer_budget(quota, target, cap)
+    K_layers = [int(prot + v) for v in k]
+    E_layers = [n - value for value in K_layers]
+    return K_layers, E_layers
+
+
+def _adakv_alpha(budget):
+    budget_error = (
+        f"invalid kvc budget: {budget!r}; expected adakv or "
+        "adakv<alpha> with finite 0 <= alpha <= 1"
+    )
+    assert isinstance(budget, str) and budget.startswith("adakv"), budget_error
+    try:
+        alpha = float(budget[5:]) if len(budget) > 5 else 0.2
+    except ValueError as error:
+        raise AssertionError(budget_error) from error
+    assert 0 <= alpha <= 1 and np.isfinite(alpha), budget_error
+    return alpha
+
+
 def is_score_budget(budget):
-    return budget == "kvzip_global"
+    if budget == "kvzip_global":
+        return True
+    if isinstance(budget, str) and budget.startswith("adakv"):
+        _adakv_alpha(budget)
+        return True
+    return False
 
 
 def score_budget_layers(budget, scores, n, prot, p):
-    assert budget == "kvzip_global", budget
-    return kvzip_global_budget(scores, n, prot, p)
+    if budget == "kvzip_global":
+        return kvzip_global_budget(scores, n, prot, p)
+    return adakv_layer_budget(scores, n, prot, p, _adakv_alpha(budget))
 
 
 def validate_fork(fork):
     budget = fork.get("budget")
     is_pyramid = isinstance(budget, str) and budget.startswith("pyramid")
-    assert budget in ("lpow1.0", "flat", "kvzip_global") or is_pyramid, (
+    is_adakv = isinstance(budget, str) and budget.startswith("adakv")
+    assert budget in ("lpow1.0", "flat") or is_pyramid or is_score_budget(budget), (
         f"invalid kvc fork budget: {budget!r}"
     )
     assert ("method" in fork) ^ ("scores" in fork), (
@@ -349,9 +551,11 @@ def validate_fork(fork):
     )
     if "method" in fork:
         method = fork["method"]
-        assert method in ("umax", "snapkv_qa", "kvzip", "triattention", "keydiff")
+        assert method in ("umax", "snapkv_qa", "kvzip", "kvzap", "triattention", "keydiff")
         if method == "umax":
-            assert budget in ("lpow1.0", "flat") or is_pyramid
+            assert budget in ("lpow1.0", "flat") or is_pyramid or is_adakv
+        if method == "kvzap":
+            assert budget in ("kvzip_global", "flat") or is_adakv
         if method == "keydiff":
             assert budget == "flat"
     assert 0 <= float(fork["p"]) <= 1, f"invalid kvc fork p: {fork['p']}"
@@ -385,9 +589,9 @@ def _parse_probe(cfg, session, n=None):
         return None
     if isinstance(probe, list):
         assert session is not None and session["op"] == "create", (
-            "kvc snapkv probes require session.op == 'create'"
+            "kvc prefill probes require session.op == 'create'"
         )
-        assert len(set(probe)) == len(probe) and set(probe) <= {"snapkv"}, (
+        assert len(set(probe)) == len(probe) and set(probe) <= {"snapkv", "kvzap"}, (
             f"invalid kvc probe: {probe!r}"
         )
         return list(probe)

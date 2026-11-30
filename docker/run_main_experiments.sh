@@ -2,7 +2,8 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: run_main_experiments.sh <27b|flashnext> [--model PATH] [--result-name NAME] [--smoke] [--n-contexts N] [--max-input N] [--budgets ...] [--tasks ...] [--dry-run]" >&2
+    echo "usage: run_main_experiments.sh <27b|flashnext> [--model PATH] [--result-name NAME] [--smoke] [--kvzap] [--n-contexts N] [--max-input N] [--budgets ...] [--tasks ...] [--dry-run]" >&2
+    echo "  opt-in extra tasks: squad gsm8k_kvzip gsm8k needle (--squad-file PATH --squad-max-new-tokens N --gsm8k-file PATH --gsm8k-max-new-tokens N --gsm8k-min-context-tokens N --needle-lengths ... --needle-depths ... --needle-repeats N --needle-seed N --needle-haystack PATH)" >&2
     exit 2
 }
 
@@ -12,6 +13,7 @@ shift
 [[ $model == 27b || $model == flashnext ]] || usage
 
 smoke=0
+with_kvzap=0
 result_name_override=
 model_path=
 dry_run=0
@@ -19,22 +21,31 @@ workspace=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 results_root=${KVC_RESULTS:-$workspace/results}
 n_contexts=
 max_input=
+gsm8k_args=()
+squad_args=()
+needle_args=()
+needle_grid_explicit=0
 budgets=(0.9 0.8 0.7 0.6 0.5 0.4 0.3 0.2 0.1)
 tasks=(scbench_kv scbench_prefix_suffix scbench_vt scbench_repoqa scbench_qa_eng scbench_qa_chn scbench_choice_eng scbench_many_shot scbench_summary scbench_mf scbench_summary_with_needles scbench_repoqa_and_kv ruler_4096)
 while [[ $# -gt 0 ]]; do
     case $1 in
         --smoke) smoke=1; shift ;;
-        --n-contexts|--max-input|--result-name|--model)
+        --kvzap) with_kvzap=1; shift ;;
+        --n-contexts|--max-input|--result-name|--model|--gsm8k-file|--gsm8k-max-new-tokens|--gsm8k-min-context-tokens|--squad-file|--squad-max-new-tokens|--needle-repeats|--needle-seed|--needle-haystack)
             [[ $# -ge 2 ]] || usage
             case $1 in
                 --n-contexts) n_contexts=$2 ;;
                 --max-input) max_input=$2 ;;
                 --result-name) result_name_override=$2 ;;
                 --model) model_path=$2 ;;
+                --gsm8k-*) gsm8k_args+=("$1" "$2") ;;
+                --squad-*) squad_args+=("$1" "$2") ;;
+                --needle-repeats) needle_args+=("$1" "$2"); needle_grid_explicit=1 ;;
+                --needle-*) needle_args+=("$1" "$2") ;;
             esac
             shift 2 ;;
         --dry-run) dry_run=1; shift ;;
-        --budgets|--tasks)
+        --budgets|--tasks|--needle-lengths|--needle-depths)
             option=$1
             shift
             values=()
@@ -43,7 +54,11 @@ while [[ $# -gt 0 ]]; do
                 shift
             done
             ((${#values[@]})) || usage
-            if [[ $option == --budgets ]]; then budgets=("${values[@]}"); else tasks=("${values[@]}"); fi ;;
+            case $option in
+                --budgets) budgets=("${values[@]}") ;;
+                --tasks) tasks=("${values[@]}") ;;
+                *) needle_args+=("$option" "${values[@]}"); needle_grid_explicit=1 ;;
+            esac ;;
         *) usage ;;
     esac
 done
@@ -52,13 +67,16 @@ done
 [[ -z $max_input || $max_input =~ ^[1-9][0-9]*$ ]] || usage
 for task in "${tasks[@]}"; do
     case $task in
-        ruler_4096|scbench_kv|scbench_prefix_suffix|scbench_vt|scbench_repoqa|scbench_qa_eng|scbench_qa_chn|scbench_choice_eng|scbench_many_shot|scbench_summary|scbench_mf|scbench_summary_with_needles|scbench_repoqa_and_kv) ;;
+        ruler_4096|squad|gsm8k|gsm8k_kvzip|needle|scbench_kv|scbench_prefix_suffix|scbench_vt|scbench_repoqa|scbench_qa_eng|scbench_qa_chn|scbench_choice_eng|scbench_many_shot|scbench_summary|scbench_mf|scbench_summary_with_needles|scbench_repoqa_and_kv) ;;
         *) echo "error: unsupported task: $task" >&2; exit 2 ;;
     esac
 done
 if ((smoke)); then
     n_contexts=2
     budgets=(0.9 0.1)
+    if ((!needle_grid_explicit)); then
+        needle_args+=(--needle-lengths 4096 --needle-depths 0 100 --needle-repeats 1)
+    fi
 fi
 
 if [[ $model == 27b ]]; then default_name=qwen38_27b; else default_name=qwen38_flash_next; fi
@@ -69,12 +87,18 @@ if [[ $model == 27b ]]; then
     export KVC_MODEL=${KVC_MODEL:-$workspace/models/Qwen3.8-27B}
     scbench_evaluator=$workspace/evaluation/scbench_eval.py
     ruler_evaluator=$workspace/evaluation/ruler_eval_vllm.py
-    selector=(--methods ours snapkv triattention kvzip keydiff)
+    methods=(ours snapkv triattention kvzip keydiff)
+    if ((with_kvzap)); then methods+=(kvzap); fi
+    selector=(--methods "${methods[@]}")
+    ruler_selector=(--arms "${methods[@]}")
 else
     export KVC_MODEL=${KVC_MODEL:-$workspace/models/Qwen3.8-Flash-Next-FP8}
     scbench_evaluator=$workspace/evaluation/scbench_eval_qwen38next_session.py
     ruler_evaluator=$workspace/evaluation/ruler_eval_qwen38next_session.py
-    selector=(--arms no_prune ours snapkv triattention kvzip keydiff --ours-budget gate)
+    arms=(no_prune ours snapkv triattention kvzip keydiff)
+    if ((with_kvzap)); then arms+=(kvzap); fi
+    selector=(--arms "${arms[@]}" --ours-budget gate)
+    ruler_selector=(--arms "${arms[@]}" --ours-budget gate)
 fi
 
 out_dir=$results_root/$result_name
@@ -97,12 +121,16 @@ for task in "${tasks[@]}"; do
     log=$out_dir/$task.log
     if [[ $task == ruler_4096 ]]; then
         evaluator=$ruler_evaluator
-        task_args=(--per-task "$ruler_count")
-        if [[ $model == flashnext ]]; then task_args+=(--ours-budget gate); fi
+        task_args=(--per-task "$ruler_count" "${ruler_selector[@]}")
     else
         evaluator=$scbench_evaluator
         task_args=(--task "$task" --n-contexts "${n_contexts:-0}" "${selector[@]}")
         [[ -z $max_input ]] || task_args+=(--max-input "$max_input")
+        case $task in
+            gsm8k|gsm8k_kvzip) if ((${#gsm8k_args[@]})); then task_args+=("${gsm8k_args[@]}"); fi ;;
+            squad) if ((${#squad_args[@]})); then task_args+=("${squad_args[@]}"); fi ;;
+            needle) if ((${#needle_args[@]})); then task_args+=("${needle_args[@]}"); fi ;;
+        esac
         task_args+=(${eval_extra_args[@]+"${eval_extra_args[@]}"})
     fi
     echo "[$(date -u +%FT%TZ)] $model $task KVC_MODEL=$KVC_MODEL KVC_TP=${KVC_TP:-1}" | tee -a "$log"
@@ -117,4 +145,6 @@ for task in "${tasks[@]}"; do
 done
 
 echo "MAIN_EXPERIMENTS done"
-python "$workspace/scripts/summarize_main_results.py" "$out_dir" --csv "$out_dir/data_main_results.csv" --markdown "$out_dir/summary.md"
+summary_args=(--csv "$out_dir/data_main_results.csv" --markdown "$out_dir/summary.md")
+if [[ -f $out_dir/needle.json ]]; then summary_args+=(--needle-csv "$out_dir/needle_grid.csv"); fi
+python "$workspace/scripts/summarize_main_results.py" "$out_dir" "${summary_args[@]}"

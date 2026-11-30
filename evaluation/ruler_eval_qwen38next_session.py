@@ -20,6 +20,7 @@ os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "1")
 os.environ.setdefault("KVC_SCORER_PATH", str(CONFIGS / "qwen38_flash_next/block_scorer.npz"))
 os.environ.setdefault("KVC_TRI_STATS", str(CONFIGS / "qwen38_flash_next/tri_stats_qwen38next.npz"))
 os.environ.setdefault("KVC_GATE_PATH", str(CONFIGS / "qwen38_flash_next/gate_heads_qwen38next.npz"))
+os.environ.setdefault("KVC_KVZAP_PATH", str(CONFIGS / "qwen38_flash_next/kvzap_mlp.npz"))
 
 import qwen38next_kvc as kvc_plugin
 from qwen38next_kvc.scorer import QSA_BLOCK_SIZE, gate_layer_weights
@@ -41,12 +42,15 @@ OUT = RESULTS / "qwen38_flash_next/ruler_4096.json"
 GPU_MEMORY_UTILIZATION = float(os.environ.get("KVC_GPU_UTIL", "0.95"))
 TENSOR_PARALLEL = int(os.environ.get("KVC_TP", "1"))
 MAX_MODEL_LEN = 16384
-ARMS = ("no_prune", "ours", "snapkv", "triattention", "kvzip", "keydiff")
+ARMS = ("no_prune", "ours", "ours_flat", "snapkv", "triattention", "kvzap", "kvzip", "keydiff")
+DEFAULT_ARMS = ("no_prune", "ours", "snapkv", "triattention", "kvzip", "keydiff")
 METHODS = {
     "ours": "paper_transfer",
+    "ours_flat": "paper_transfer",
     "snapkv": "snapkv",
     "triattention": "triattention",
     "keydiff": "keydiff",
+    "kvzap": "kvzap",
     "kvzip": "kvzip",
 }
 
@@ -90,7 +94,7 @@ def main():
     parser.add_argument("--parquet", type=Path, default=PARQUET)
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--budgets", nargs="+", type=float, default=list(BUDGETS))
-    parser.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
+    parser.add_argument("--arms", nargs="+", choices=ARMS, default=list(DEFAULT_ARMS))
     parser.add_argument("--ours-budget", choices=("flat", "gate"), default="gate",
                         help="layer budget of the ours arm; gate reads the gate table at KVC_GATE_PATH")
     parser.add_argument("--resume", action="store_true")
@@ -108,6 +112,11 @@ def main():
     tri_stats = os.environ.get("KVC_TRI_STATS")
     if "triattention" in args.arms:
         assert tri_stats and Path(tri_stats).is_file(), tri_stats
+    if "kvzap" in args.arms:
+        kvzap_path = os.environ["KVC_KVZAP_PATH"]
+        assert Path(kvzap_path).is_file(), (
+            f"missing KVzap scorer {kvzap_path!r}; train it via training/qwen38_flash_next/train_kvzap.py"
+        )
     items = load_items(args.parquet, args.per_task, args.tasks)
     if args.limit is not None:
         items = items[: args.limit]
@@ -127,6 +136,7 @@ def main():
             scorer=os.environ["KVC_SCORER_PATH"],
             gate=os.environ["KVC_GATE_PATH"],
             tri_stats=os.environ["KVC_TRI_STATS"],
+            **({"kvzap": os.environ["KVC_KVZAP_PATH"]} if "kvzap" in args.arms else {}),
         ),
         "scorer": recorded(scorer_path),
         "tri_stats": recorded(tri_stats),
@@ -214,7 +224,9 @@ def main():
                 "method": "identity",
                 "budget": "flat",
                 "session": {"key": parent, "op": "create"},
-                "probe": [METHODS[arm] for arm in args.arms if arm not in ("no_prune", "kvzip")],
+                "probe": list(dict.fromkeys(
+                    METHODS[arm] for arm in args.arms if arm not in ("no_prune", "kvzip")
+                )),
             }
             print(f"RULER_ITEM_START {item_key} n={n} prot={prot}", flush=True)
             prediction, token_ids, seconds, parent_stats = generate(
@@ -272,7 +284,7 @@ def main():
             for arm in (a for a in args.arms if a != "no_prune"):
                 method = METHODS[arm]
                 budget_cfg = (
-                    {"budget": "kvzip_global"} if arm == "kvzip"
+                    {"budget": "kvzip_global"} if arm in ("kvzip", "kvzap")
                     else {"budget": "gate", "gate_path": gate_path} if arm == "ours" and gate_path
                     else {"budget": "flat"}
                 )

@@ -12,9 +12,12 @@ from collections import defaultdict
 from pathlib import Path
 
 from dataset_fetch import load_scbench
-from paths import CONFIGS, MODELS, RESULTS, artifact_state, recorded, save_json
+from extra_benchmarks import (
+    EXTRA_TASKS, add_extra_arguments, load_extra_examples, prepare_extra_example,
+)
+from paths import CONFIGS, DATA, MODELS, RESULTS, artifact_state, recorded, save_json
 from model_limits import GENERATION_RESERVE, default_max_input, model_max_positions
-from scbench_metrics import score_lenient, score_one, score_summary
+from scbench_metrics import SCORING_VERSION, score_lenient, score_one, score_summary
 from scbench_tasks import (
     TASKS,
     build_scdq_prompts,
@@ -23,6 +26,8 @@ from scbench_tasks import (
     max_new_tokens,
     needle_index,
 )
+
+assert SCORING_VERSION == "scbench-local-v2"
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
@@ -33,6 +38,7 @@ os.environ.setdefault("KVC_STATS_KEYS", "1")
 os.environ.setdefault("KVC_SCORER_PATH", str(CONFIGS / "qwen38_flash_next/block_scorer.npz"))
 os.environ.setdefault("KVC_TRI_STATS", str(CONFIGS / "qwen38_flash_next/tri_stats_qwen38next.npz"))
 os.environ.setdefault("KVC_GATE_PATH", str(CONFIGS / "qwen38_flash_next/gate_heads_qwen38next.npz"))
+os.environ.setdefault("KVC_KVZAP_PATH", str(CONFIGS / "qwen38_flash_next/kvzap_mlp.npz"))
 
 import qwen38next_kvc as kvc_plugin
 from qwen38next_kvc.scorer import gate_layer_weights
@@ -52,15 +58,17 @@ NUM_VISIBLE_DEVICES = len([device for device in VISIBLE_DEVICES.split(",") if de
 DELIMITER = "[SEPSEPSEP]"
 METHODS = {
     "ours": "paper_transfer",
+    "ours_flat": "paper_transfer",
     "snapkv": "snapkv",
     "triattention": "triattention",
     "keydiff": "keydiff",
+    "kvzap": "kvzap",
     "kvzip": "kvzip",
 }
 
 
 def fork_budget(arm, ours_budget, gate_path) -> dict:
-    if arm == "kvzip":
+    if arm in ("kvzip", "kvzap"):
         return {"budget": "kvzip_global"}
     if arm == "ours" and ours_budget == "gate":
         return {"budget": "gate", "gate_path": gate_path}
@@ -238,7 +246,7 @@ def plugin_digest(plugin_file):
 
 
 def resume_config_mismatch(previous, config):
-    ignore = {"arms", "budget_rule", "plugin"}
+    ignore = {"arms", "budget_rule", "plugin", "scoring_version"}
     missing = "<missing>"
     return {
         key: (previous.get(key, missing), config.get(key, missing))
@@ -249,7 +257,7 @@ def resume_config_mismatch(previous, config):
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--task", required=True, choices=sorted(TASKS))
+    parser.add_argument("--task", required=True, choices=sorted((*TASKS, *EXTRA_TASKS)))
     parser.add_argument("--n-contexts", type=int, default=8)
     parser.add_argument(
         "--budgets", nargs="+", type=float, default=[0.1, 0.2, 0.5]
@@ -257,9 +265,9 @@ def parse_args():
     parser.add_argument(
         "--arms",
         nargs="+",
-        choices=["no_prune", "ours", "snapkv", "triattention", "kvzip", "keydiff"],
+        choices=["no_prune", "ours", "ours_flat", "snapkv", "triattention", "kvzap", "kvzip", "keydiff"],
         default=["no_prune", "ours", "snapkv", "triattention", "kvzip", "keydiff"],
-        help="ours = the learned token scorer",
+        help="ours = the learned token scorer; ours_flat = uniform layer budgets",
     )
     parser.add_argument("--ours-budget", choices=["gate", "flat"], default="gate")
     parser.add_argument("--max-input", type=int, default=None,
@@ -268,6 +276,7 @@ def parse_args():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--context-indices", type=parse_context_indices)
     parser.add_argument("--seed-from", type=Path)
+    add_extra_arguments(parser)
     args = parser.parse_args()
     if args.context_indices is not None and args.n_contexts != 0:
         parser.error("--context-indices requires --n-contexts 0")
@@ -299,6 +308,11 @@ def main():
     tri_stats = os.environ.get("KVC_TRI_STATS")
     if "triattention" in args.arms:
         assert tri_stats and Path(tri_stats).is_file(), tri_stats
+    if "kvzap" in args.arms:
+        kvzap_path = os.environ["KVC_KVZAP_PATH"]
+        assert Path(kvzap_path).is_file(), (
+            f"missing KVzap scorer {kvzap_path!r}; train it via training/qwen38_flash_next/train_kvzap.py"
+        )
     gate_path = os.environ.get("KVC_GATE_PATH")
     gate_weights = None
     if "ours" in args.arms and args.ours_budget == "gate":
@@ -312,6 +326,7 @@ def main():
         "n_contexts": args.n_contexts,
         "budgets": args.budgets,
         "arms": args.arms,
+        "scoring_version": "scbench-local-v2",
         "max_input": args.max_input,
         "model": recorded(MODEL),
         "model_family": "flashnext",
@@ -320,6 +335,7 @@ def main():
             scorer=os.environ["KVC_SCORER_PATH"],
             gate=os.environ["KVC_GATE_PATH"],
             tri_stats=os.environ["KVC_TRI_STATS"],
+            **({"kvzap": os.environ["KVC_KVZAP_PATH"]} if "kvzap" in args.arms else {}),
         ),
         "plugin": recorded(plugin_path),
         "plugin_digest": plugin_digest(plugin_path),
@@ -328,9 +344,18 @@ def main():
         "gate_path": recorded(gate_path) if args.ours_budget == "gate" else None,
         "gate_layer_weights": gate_weights,
         "session_fork": True,
-        "budget_rule": {"ours": args.ours_budget, "kvzip": "kvzip_global", "others": "flat"},
+        "budget_rule": {
+            "ours": args.ours_budget,
+            "ours_flat": "flat",
+            "kvzip": "kvzip_global",
+            "kvzap": "kvzip_global",
+            "others": "flat",
+        },
         "kvzip_chunk": KVZIP_CHUNK,
     }
+    extra_examples = None
+    if args.task in ("gsm8k", "gsm8k_kvzip", "squad", "needle"):
+        extra_examples, config["extra_benchmark"] = load_extra_examples(args, DATA)
     source = out if out.exists() else (
         args.seed_from if args.seed_from and args.seed_from.exists() else None
     )
@@ -360,14 +385,17 @@ def main():
         for row in payload["rows"]
     }
     repo_needles = {}
-    load_n = (
-        0
-        if args.task in ("scbench_repoqa", "scbench_repoqa_and_kv")
-        else args.n_contexts
-    )
-    loaded = load_scbench(args.task, load_n)
-    repo_needles = needle_index(args.task, loaded)
-    examples = loaded if args.n_contexts == 0 else loaded[: args.n_contexts]
+    if args.task in EXTRA_TASKS:
+        examples = extra_examples
+    else:
+        load_n = (
+            0
+            if args.task in ("scbench_repoqa", "scbench_repoqa_and_kv")
+            else args.n_contexts
+        )
+        loaded = load_scbench(args.task, load_n)
+        repo_needles = needle_index(args.task, loaded)
+        examples = loaded if args.n_contexts == 0 else loaded[: args.n_contexts]
     if args.context_indices is not None:
         assert args.context_indices[-1].stop <= len(examples), (
             f"--context-indices out of range for {len(examples)} contexts"
@@ -441,6 +469,8 @@ def main():
             "seconds": seconds,
             "mode": stats["session"]["op"],
         }
+        if args.task in EXTRA_TASKS:
+            row.update(example["metadata"])
         if "first_step_scheduled_tokens" in stats:
             row["first_step_scheduled_tokens"] = stats[
                 "first_step_scheduled_tokens"
@@ -474,40 +504,46 @@ def main():
         if (args.context_indices is not None and
                 not any(context_index in span for span in args.context_indices)):
             continue
-        prompts, labels, turn_tasks = build_scdq_prompts(
-            example, args.task, tok, vt_terse_hint=True
-        )
-        ctx_ids, prefix_ids, truncated = context_tokens(tok, prompts[0], prefix, args.max_input)
-        truncated_contexts[context_index] = truncated
-        context = context_text(args.task, example[example_context_field(args.task)])
-        assert context, "empty context"
-        for candidate in (context, context.lstrip(), context.rstrip(), context.strip()):
-            if candidate and prompts[0].endswith(candidate):
-                protected_prompt = prompts[0][: -len(candidate)]
-                break
-        else:
-            raise AssertionError(
-                (repr(context[:60]), repr(context[-60:]), repr(prompts[0][-60:]))
+        if args.task in EXTRA_TASKS:
+            ctx_ids, query_data, prot = prepare_extra_example(
+                example, args.task, tok, args.max_input, block_size=4
             )
-        prot = min(256, len(tok(protected_prompt, add_special_tokens=False).input_ids))
-        query_data = []
-        for query, label, turn, turn_task in zip(
-            prompts[1:], labels, example["multi_turns"], turn_tasks
-        ):
-            score_needles = None
-            if (turn_task or args.task) == "scbench_repoqa":
-                score_needles = {
-                    "name": turn["name"],
-                    "lang": example["lang"],
-                    "functions": repo_needles[example["repo"]],
-                }
-            query_data.append((
-                tok(query, add_special_tokens=False).input_ids,
-                label,
-                turn_task,
-                max_new_tokens(args.task, turn),
-                score_needles,
-            ))
+            truncated_contexts[context_index] = False
+        else:
+            prompts, labels, turn_tasks = build_scdq_prompts(
+                example, args.task, tok, vt_terse_hint=True
+            )
+            ctx_ids, prefix_ids, truncated = context_tokens(tok, prompts[0], prefix, args.max_input)
+            truncated_contexts[context_index] = truncated
+            context = context_text(args.task, example[example_context_field(args.task)])
+            assert context, "empty context"
+            for candidate in (context, context.lstrip(), context.rstrip(), context.strip()):
+                if candidate and prompts[0].endswith(candidate):
+                    protected_prompt = prompts[0][: -len(candidate)]
+                    break
+            else:
+                raise AssertionError(
+                    (repr(context[:60]), repr(context[-60:]), repr(prompts[0][-60:]))
+                )
+            prot = min(256, len(tok(protected_prompt, add_special_tokens=False).input_ids))
+            query_data = []
+            for query, label, turn, turn_task in zip(
+                prompts[1:], labels, example["multi_turns"], turn_tasks
+            ):
+                score_needles = None
+                if (turn_task or args.task) == "scbench_repoqa":
+                    score_needles = {
+                        "name": turn["name"],
+                        "lang": example["lang"],
+                        "functions": repo_needles[example["repo"]],
+                    }
+                query_data.append((
+                    tok(query, add_special_tokens=False).input_ids,
+                    label,
+                    turn_task,
+                    max_new_tokens(args.task, turn),
+                    score_needles,
+                ))
         n = len(ctx_ids)
         expected = len(query_data) * (
             int("no_prune" in args.arms)
@@ -519,7 +555,7 @@ def main():
             continue
         needed_arms = [
             arm
-            for arm in ("ours", "snapkv", "triattention", "kvzip", "keydiff")
+            for arm in ("ours", "ours_flat", "snapkv", "triattention", "kvzap", "kvzip", "keydiff")
             if arm in args.arms
             and any(
                 key(context_index, query_index, arm, budget) not in completed
@@ -542,9 +578,9 @@ def main():
                     "method": "identity",
                     "budget": "flat",
                     "session": {"key": parent, "op": "create"},
-                    "probe": [
+                    "probe": list(dict.fromkeys(
                         METHODS[arm] for arm in needed_arms if arm != "kvzip"
-                    ],
+                    )),
                 },
             )
             live.add(parent)

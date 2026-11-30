@@ -67,8 +67,7 @@ def atomic_npz(path, **arrays):
 
 
 def static_gate_weights(gate_heads):
-    gqa = NUM_QUERY_HEADS // NUM_KV_HEADS
-    return gate_heads.reshape(len(FULL_LAYERS), NUM_KV_HEADS, gqa).max(2).mean(1)
+    return gate_heads.mean(1)
 
 
 def load_rollouts(path, index, doc, context_ids, args):

@@ -12,12 +12,12 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
-from vllm.models.qwen4_exp.nvidia.indexer_qsa import QSAIndexer
 # Import the model module before qsa: qsa.py ends with `from . import model`, while model.py
 # starts by doing `from .qsa import Qwen4ExpQSAAttention`. Once qsa is the module being
 # initialized its class is not defined yet, so importing qsa first raises an ImportError.
 # Going through model.py runs qsa.py to completion and leaves both names resolvable.
 import vllm.models.qwen4_exp.nvidia.model  # noqa: F401
+import vllm.models.qwen4_exp.nvidia.qsa as qsa_module
 from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionImpl
 from vllm.models.qwen4_exp.common.qsa_cache import QSAMetadataBuilder
 from vllm.utils.math_utils import cdiv
@@ -31,7 +31,7 @@ from . import parallel
 from .rpc import TRI_RECORDS
 from .sessions import (
     WORKER_SESSIONS, _cache_layers, _recurrent_layers, _restore_recurrent,
-    _snapshot_recurrent, gather_qsa_blocks, gather_rows, regroup_qsa,
+    _snapshot_recurrent, gather_qsa_blocks, gather_rows,
 )
 from .loo import head_metrics, output_weight, sparse_loo
 from .keydiff_math import layer_scores as keydiff_layer_scores
@@ -43,6 +43,7 @@ from .scorer import (
     NUM_QUERY_HEADS,
     QSA_BLOCK_SIZE,
     SNAPKV_WINDOW,
+    kvzap_chunk_scores,
     kvzip_layer_scores,
     paper_transfer_scores,
     parse_kvc,
@@ -77,14 +78,6 @@ def _scores_requested(state, method):
     return method in state.get("probe", ()) or (
         state["method"] == method
         and any(k < state["n"] for k in state["K_layers"])
-    )
-
-
-def _index_keys_requested(state):
-    # An unpruned session may later fork KVzip children without prefill probes.
-    session = state.get("session")
-    return any(k < state["n"] for k in state["K_layers"]) or (
-        session is not None and session["op"] == "create"
     )
 
 
@@ -233,6 +226,52 @@ def _stash_snapkv_queries(layer_name, queries):
 
 
 @torch.no_grad()
+def _stash_kvzap_scores(layer_name, hidden_states):
+    ctx = _CTX
+    if ctx is None or not ctx.get("has_kvzap_prefill"):
+        return
+    match = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", layer_name)
+    layer = int(match.group(1)) if match else None
+    if layer not in FULL_LAYERS:
+        return
+    if hidden_states.dim() == 3 and hidden_states.shape[0] == 1:
+        hidden_states = hidden_states[0]
+    expected = sum(count for _, _, _, count in ctx["prefill_segments"])
+    if hidden_states.shape[0] != expected:
+        return
+    fi = FULL_LAYERS.index(layer)
+    states = _worker_states(ctx["runner"])
+    for offset, req_id, start, count in ctx["prefill_segments"]:
+        state = states.get(req_id)
+        if state is None or not _scores_requested(state, "kvzap") or start >= state["n"]:
+            continue
+        count = min(count, state["n"] - start)
+        if count <= 0:
+            continue
+        h_seg = hidden_states[offset : offset + count]
+        if parallel.rank_size()[0] == 0:
+            torch.cuda.synchronize()
+            started = time.perf_counter()
+            sc = kvzap_chunk_scores(h_seg, fi)
+            torch.cuda.synchronize()
+            state["kvzap_seconds"] = state.get("kvzap_seconds", 0.0) + (
+                time.perf_counter() - started
+            )
+            if "kvzap_scores" not in state:
+                state["kvzap_scores"] = torch.empty(
+                    (len(FULL_LAYERS), state["n"]),
+                    dtype=torch.float32,
+                    device=h_seg.device,
+                )
+            state["kvzap_scores"][fi, start : start + count].copy_(sc)
+        if "kvzap_seen" not in state:
+            state["kvzap_seen"] = np.zeros(
+                (len(FULL_LAYERS), state["n"]), dtype=np.bool_
+            )
+        state["kvzap_seen"][fi, start : start + count] = True
+
+
+@torch.no_grad()
 def _stash_tri_calibration(layer_name, queries, positions):
     ctx = _CTX
     if ctx is None or not ctx["has_tri_calibration"]:
@@ -334,36 +373,6 @@ def _record_attention(layer, query, kv_cache, metadata, output):
                 raise RuntimeError(f"main-attention LOO reconstruction failed at L{FULL_LAYERS[fi]}: {relative.tolist()}")
             state["record_umax"][fi] = torch.maximum(state["record_umax"][fi], influence.amax(1))
             state["record_loo_rows"][fi] += last - first
-
-
-@torch.no_grad()
-def _stash_index_keys(indexer, positions, projected):
-    ctx = _CTX
-    if ctx is None:
-        return
-    fi = FULL_LAYERS.index(indexer.layer_id)
-    raw_keys = projected[0][:, -indexer.index_head_dim:]
-    assert indexer.index_kv_heads == 1
-    for offset, req_id, start, count in ctx["prefill_segments"]:
-        state = _worker_states(ctx["runner"]).get(req_id)
-        if state is None or state["compacted"] or not _index_keys_requested(state):
-            continue
-        end = min(start + count, state["n"])
-        if start >= end:
-            continue
-        if "index_keys" not in state:
-            # Keep the unpooled indexer keys on CPU until forks are materialized.
-            # The native four-token ring cannot reconstruct arbitrary new groups.
-            state["index_keys"] = {}
-            state["index_positions"] = torch.empty((*positions.shape[:-1], state["n"]), dtype=positions.dtype)
-            state["index_seen"] = np.zeros(len(FULL_LAYERS), dtype=np.int64)
-        assert state["index_seen"][fi] == start, (fi, start, state["index_seen"])
-        if fi not in state["index_keys"]:
-            state["index_keys"][fi] = torch.empty((state["n"], indexer.index_head_dim), dtype=raw_keys.dtype)
-        section = slice(offset, offset + end - start)
-        state["index_keys"][fi][start:end].copy_(raw_keys[section].cpu())
-        state["index_positions"][..., start:end].copy_(positions[..., section].cpu())
-        state["index_seen"][fi] = end
 
 
 @torch.no_grad()
@@ -577,6 +586,19 @@ def _keydiff_scores(runner, req_id, state):
 
 
 @torch.no_grad()
+def _kvzap_scores(req_id, state):
+    seen = state.get("kvzap_seen")
+    if seen is None:
+        raise RuntimeError(f"request {req_id} has no KVzap prefill scores")
+    missing = np.argwhere(~seen)
+    if missing.size:
+        raise RuntimeError(f"missing KVzap prefill scores: {missing[:8].tolist()}")
+    if parallel.rank_size()[0] != 0:
+        return np.empty((len(FULL_LAYERS), state["n"]), dtype=np.float32)
+    return state["kvzap_scores"].cpu().numpy().astype(np.float32, copy=False)
+
+
+@torch.no_grad()
 def _compact_request(runner, req_id, state):
     torch.cuda.synchronize()
     score_started = time.perf_counter()
@@ -584,7 +606,7 @@ def _compact_request(runner, req_id, state):
         _finish_tri_calibration(req_id, state)
     score_methods = list(state["probe"])
     if (
-        state["method"] in ("paper_transfer", "snapkv", "triattention", "keydiff")
+        state["method"] in ("paper_transfer", "snapkv", "triattention", "keydiff", "kvzap")
         and any(k < state["n"] for k in state["K_layers"])
         and state["method"] not in score_methods
     ):
@@ -609,15 +631,17 @@ def _compact_request(runner, req_id, state):
             values = _snapkv_scores(runner, req_id, state)
         elif method == "triattention":
             values = _triattention_scores(runner, req_id, state)
+        elif method == "kvzap":
+            values = _kvzap_scores(req_id, state)
         else:
             assert method == "keydiff"
             values = _keydiff_scores(runner, req_id, state)
         scores_by_method[method] = parallel.sync_from_rank0(values, runner.device)
-        probe_seconds[method] = time.perf_counter() - method_started
+        elapsed = time.perf_counter() - method_started
+        if method == "kvzap":
+            elapsed += float(state.get("kvzap_seconds", 0.0))
+        probe_seconds[method] = elapsed
     scores = scores_by_method.get(state["method"])
-    if _index_keys_requested(state):
-        if "index_seen" not in state or np.any(state["index_seen"] != state["n"]):
-            raise RuntimeError(f"incomplete raw QSA-key capture for {req_id}")
     keep, keep_blocks = select_keep(
         scores,
         state["n"],
@@ -689,10 +713,7 @@ def _compact_request(runner, req_id, state):
         assert index_page_tokens == states_per_page * QSA_BLOCK_SIZE, (
             index_page_tokens, states_per_page
         )
-        if keep_blocks[fi] is None:
-            regroup_qsa(layer.indexer, state["index_keys"][fi], state["index_positions"], keep[fi], index_row)
-        else:
-            gather_qsa_blocks(index_kv, index_row, keep_blocks[fi], index_row, states_per_page)
+        gather_qsa_blocks(index_kv, index_row, keep_blocks[fi], index_row, states_per_page)
         index_new_count = cdiv(k_layer, index_page_tokens)
         index_row_tensor[index_new_count:index_row_count].zero_()
         tables.num_blocks.np[index_gid, req_index] = index_new_count
@@ -754,9 +775,6 @@ def _compact_request(runner, req_id, state):
         session["probe_seconds"] = {
             method: probe_seconds[method] for method in state["probe"]
         }
-        if all(k == state["n"] for k in state["K_layers"]):
-            session["index_keys"] = state["index_keys"]
-            session["index_positions"] = state["index_positions"]
         stats["probe_seconds"] = dict(session["probe_seconds"])
     _record_stats(req_id, state, stats)
     if state["dump"] and parallel.rank_size()[0] == 0:
@@ -801,9 +819,9 @@ def _compact_request(runner, req_id, state):
     state.pop("gate_tokens", None)
     state.pop("snap_queries", None)
     state.pop("snap_seen", None)
-    state.pop("index_keys", None)
-    state.pop("index_positions", None)
-    state.pop("index_seen", None)
+    state.pop("kvzap_scores", None)
+    state.pop("kvzap_seen", None)
+    state.pop("kvzap_seconds", None)
     state.pop("tri_sum_real", None)
     state.pop("tri_sum_imag", None)
     state.pop("tri_sum_abs", None)
@@ -840,8 +858,12 @@ def patch_worker():
     original_qsa_build = QSAMetadataBuilder.build
     original_core = QwenGatedDeltaNetAttention._forward_core
     original_fused = gdn_module.fused_post_conv_prep
+    original_attn_forward = Qwen3NextAttention.forward
+    qsa_attn_cls = getattr(qsa_module, "Qwen4ExpQSAAttention", None)
+    original_qsa_attn_forward = (
+        qsa_attn_cls.forward if qsa_attn_cls is not None else None
+    )
     original_project = Qwen3NextAttention._project_qkv_gate
-    original_indexer = QSAIndexer.forward
     original_attention = Qwen4ExpQSAFlashAttentionImpl.forward_qsa
 
     def initialize(self, kv_cache_config, *args, **kwargs):
@@ -1058,13 +1080,6 @@ def patch_worker():
             "boundaries": boundaries,
             "prefill_segments": segments,
             "has_paper_prefill": has_paper_prefill,
-            "has_index_prefill": any(
-                states.get(req_id) is not None
-                and not states[req_id]["compacted"]
-                and _index_keys_requested(states[req_id])
-                and computed[index] < states[req_id]["n"]
-                for index, req_id in enumerate(req_ids)
-            ),
             "has_gate_capture": any(
                 states.get(req_id) is not None
                 and (
@@ -1080,6 +1095,12 @@ def patch_worker():
             "has_snapkv_prefill": any(
                 states.get(req_id) is not None
                 and _scores_requested(states[req_id], "snapkv")
+                and computed[index] < states[req_id]["n"]
+                for index, req_id in enumerate(req_ids)
+            ),
+            "has_kvzap_prefill": any(
+                states.get(req_id) is not None
+                and _scores_requested(states[req_id], "kvzap")
                 and computed[index] < states[req_id]["n"]
                 for index, req_id in enumerate(req_ids)
             ),
@@ -1212,6 +1233,26 @@ def patch_worker():
             _stash_features(_CURRENT_GDN_LAYER, result[2], result[3], result[4])
         return result
 
+    def _extract_hidden_states(args, kwargs):
+        hidden_states = kwargs.get("hidden_states") if kwargs else None
+        if hidden_states is None:
+            tensors = [a for a in args if torch.is_tensor(a) and a.is_floating_point()]
+            if tensors:
+                hidden_states = tensors[0]
+        return hidden_states
+
+    def attn_forward(self, *args, **kwargs):
+        hidden_states = _extract_hidden_states(args, kwargs)
+        if hidden_states is not None:
+            _stash_kvzap_scores(getattr(self, "layer_name", ""), hidden_states)
+        return original_attn_forward(self, *args, **kwargs)
+
+    def qsa_attn_forward(self, *args, **kwargs):
+        hidden_states = _extract_hidden_states(args, kwargs)
+        if hidden_states is not None:
+            _stash_kvzap_scores(getattr(self, "layer_name", ""), hidden_states)
+        return original_qsa_attn_forward(self, *args, **kwargs)
+
     def project(self, *args, **kwargs):
         result = original_project(self, *args, **kwargs)
         layer_name = getattr(self, "layer_name", "")
@@ -1224,19 +1265,6 @@ def patch_worker():
         if result[3] is not None:
             _stash_gate(getattr(self, "layer_name", ""), result[3])
         return result
-
-    def indexer(self, *args, **kwargs):
-        positions = args[1] if len(args) > 1 else kwargs["positions"]
-        handle = None
-        if _CTX is not None and _CTX["has_index_prefill"]:
-            handle = self.index_qk_proj.register_forward_hook(
-                lambda module, inputs, output: _stash_index_keys(self, positions, output)
-            )
-        try:
-            return original_indexer(self, *args, **kwargs)
-        finally:
-            if handle is not None:
-                handle.remove()
 
     def attention(self, layer, query, key, value, kv_cache, attn_metadata, output, *args, **kwargs):
         result = original_attention(self, layer, query, key, value, kv_cache, attn_metadata, output, *args, **kwargs)
@@ -1277,6 +1305,8 @@ def patch_worker():
     QSAMetadataBuilder.build = qsa_build
     QwenGatedDeltaNetAttention._forward_core = core
     gdn_module.fused_post_conv_prep = fused
+    Qwen3NextAttention.forward = attn_forward
+    if qsa_attn_cls is not None and qsa_attn_cls is not Qwen3NextAttention:
+        qsa_attn_cls.forward = qsa_attn_forward
     Qwen3NextAttention._project_qkv_gate = project
-    QSAIndexer.forward = indexer
     Qwen4ExpQSAFlashAttentionImpl.forward_qsa = attention

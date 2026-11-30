@@ -58,8 +58,8 @@ def aggregate_gate_table(records_dir, out_path, limit=0, expected_model=None):
         model=np.asarray(model),
         definition=np.asarray(
             "token-weighted mean over the recording corpus of the per-document prefill "
-            "mean sigmoid output gate per query head; the allocator takes the max inside "
-            "each GQA group, then the layer mean"
+            "mean sigmoid output gate per query head; the allocator takes the mean "
+            "across all query heads in each layer"
         ),
     )
     os.replace(temporary, out_path)
@@ -67,9 +67,7 @@ def aggregate_gate_table(records_dir, out_path, limit=0, expected_model=None):
         "path": str(out_path),
         "documents": len(paths),
         "tokens": tokens,
-        "layer_weights": gate_heads.astype(np.float64).reshape(
-            len(FULL_LAYERS), NUM_KV_HEADS, gqa
-        ).max(2).mean(1).tolist(),
+        "layer_weights": gate_heads.astype(np.float64).mean(1).tolist(),
     }
 
 

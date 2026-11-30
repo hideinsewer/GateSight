@@ -19,17 +19,15 @@ NUM_GDN_HEADS = 48
 QSA_BLOCK_SIZE = 4
 SNAPKV_WINDOW = 32
 SNAPKV_POOL_SIZE = 7
-_REPO_SCORER = (
-    Path(__file__).resolve().parents[3]
-    / "configs/qwen38_flash_next/block_scorer.npz"
-)
-SCORER_PATH = os.environ.get(
-    "KVC_SCORER_PATH",
-    str(_REPO_SCORER),
-)
+_REPO_CONFIG = Path(__file__).resolve().parents[3] / "configs/qwen38_flash_next"
+_REPO_SCORER = _REPO_CONFIG / "block_scorer.npz"
+_REPO_KVZAP = _REPO_CONFIG / "kvzap_mlp.npz"
+SCORER_PATH = os.environ.get("KVC_SCORER_PATH", str(_REPO_SCORER))
+KVZAP_PATH = os.environ.get("KVC_KVZAP_PATH", str(_REPO_KVZAP))
 _SCORERS = {}
 _STACKED = {}
-_SCORE_METHODS = ("paper_transfer", "snapkv", "triattention", "keydiff")
+_KVZAP = {}
+_SCORE_METHODS = ("paper_transfer", "snapkv", "triattention", "keydiff", "kvzap")
 
 
 def context_hash(token_ids, n):
@@ -84,40 +82,74 @@ def _parse_probe(cfg, session, n=None):
     return {"kvzip": {"start": start, "end": end, "sink": sink}}
 
 
-def _largest_remainder(target, weights, upper, lower):
-    weights = np.asarray(weights, dtype=np.float64)
-    assert lower * len(weights) <= target <= upper * len(weights)
-    raw = weights / weights.sum() * target
-    values = np.clip(np.floor(raw), lower, upper).astype(np.int64)
-    remainder = raw - values
-    short = int(target - values.sum())
-    while short > 0:
-        choices = np.flatnonzero(values < upper)
-        for index in choices[np.argsort(-remainder[choices])][:short]:
-            values[index] += 1
-            short -= 1
-            remainder[index] = -np.inf
-    while short < 0:
-        choices = np.flatnonzero(values > lower)
-        for index in choices[np.argsort(remainder[choices])][:-short]:
-            values[index] -= 1
-            short += 1
-            remainder[index] = np.inf
-    assert values.sum() == target
-    return values
+def _proportional_budget(target, weights, upper, lower):
+    """Integer budgets proportional to ``weights``, each within [lower, upper]
+    and summing to ``target`` (exact piecewise-linear water-filling)."""
+    w = np.asarray(weights, dtype=np.float64)
+    h = len(w)
+    assert h > 0 and np.all(w > 0) and np.all(np.isfinite(w)), (
+        f"budget weights must be positive and finite: {w}"
+    )
+    assert lower * h <= target <= upper * h, (
+        f"budget {target} not reachable with {h} entries in [{lower}, {upper}]"
+    )
+    if target == lower * h:
+        return np.full(h, lower, dtype=np.int64)
+    if target == upper * h:
+        return np.full(h, upper, dtype=np.int64)
+
+    def clipped_total(lam):
+        return float(np.minimum(upper, np.maximum(lower, lam * w)).sum())
+
+    points = np.unique(np.concatenate([lower / w, upper / w]))
+    totals = np.array([clipped_total(point) for point in points])
+    j = int(np.searchsorted(totals, target))
+    assert 0 < j < len(points), (target, totals)
+    low, high = points[j - 1], points[j]
+    mid = (low + high) / 2
+    active = (lower < mid * w) & (mid * w < upper)
+    assert active.any(), (target, low, high)
+    fixed = clipped_total(low) - float((low * w[active]).sum())
+    lam = (target - fixed) / float(w[active].sum())
+
+    real = lam * w
+    k = np.empty(h, dtype=np.int64)
+    at_lower = real <= lower
+    at_upper = real >= upper
+    k[at_lower] = lower
+    k[at_upper] = upper
+    free = ~(at_lower | at_upper)
+    base = np.floor(real[free]).astype(np.int64)
+    short = target - int(k[~free].sum()) - int(base.sum())
+    assert 0 <= short <= len(base), (short, len(base))
+    fraction = real[free] - base
+    base[np.argsort(-fraction, kind="stable")[:short]] += 1
+    k[free] = base
+    assert k.sum() == target, f"allocation drifted: {k.sum()} != {target}"
+    assert np.all((lower <= k) & (k <= upper)), (k, lower, upper)
+    return k
 
 
 def gate_layer_weights(path, model=None):
     with np.load(path) as source:
-        if model is not None and ("model" not in source or str(source["model"]) != checkpoint_identity(model)):
-            raise ValueError(f"gate table {path} was not calibrated on {model}")
+        if model is not None:
+            if "model" not in source:
+                raise ValueError(f"gate table {path} was not calibrated on {model}; regenerate it from this checkpoint's records")
+            stored = str(source["model"])
+            try:
+                expected = checkpoint_identity(model)
+                stored_norm = checkpoint_identity(stored)
+            except ValueError:
+                expected = str(model)
+                stored_norm = stored
+            if stored_norm != expected:
+                raise ValueError(f"gate table {path} was not calibrated on {model}; regenerate it from this checkpoint's records")
         heads = np.asarray(source["gate_heads"], dtype=np.float64)
         assert np.array_equal(source["full_layers"], FULL_LAYERS)
         assert int(source["gqa"]) == NUM_QUERY_HEADS // NUM_KV_HEADS
     assert heads.shape == (len(FULL_LAYERS), NUM_QUERY_HEADS), heads.shape
     assert np.isfinite(heads).all() and np.all((0 <= heads) & (heads <= 1)) and heads.sum() > 0, "invalid output gates"
-    # Match the paper allocator: max inside each GQA group, then the layer mean.
-    return heads.reshape(len(FULL_LAYERS), NUM_KV_HEADS, -1).max(2).mean(1)
+    return heads.mean(1)
 
 
 def budget_layers(n, prot, p, budget, gate_path=None):
@@ -133,7 +165,7 @@ def budget_layers(n, prot, p, budget, gate_path=None):
         assert isinstance(gate_path, str) and gate_path, (
             "gate budget requires gate_path"
         )
-        body_layers = _largest_remainder(
+        body_layers = _proportional_budget(
             flat_body * len(FULL_LAYERS),
             gate_layer_weights(gate_path),
             body,
@@ -149,8 +181,14 @@ def budget_layers(n, prot, p, budget, gate_path=None):
 
 
 def kvzip_global_budget(scores, n, prot, p):
-    """Rank individual tokens globally, then align each layer's count to four."""
+    """Rank native 4-token QSA blocks globally by block mean, preserving total budget."""
+    return adakv_qsa_budget(scores, n, prot, p, alpha=0.0)
+
+
+def adakv_qsa_budget(scores, n, prot, p, alpha=0.2):
+    """Ada-KV / global top-B allocation over native 4-token QSA block means."""
     assert n % QSA_BLOCK_SIZE == prot % QSA_BLOCK_SIZE == 0
+    assert 0.0 <= alpha <= 1.0 and np.isfinite(alpha)
     array = np.asarray(scores, dtype=np.float64)
     assert array.shape == (len(FULL_LAYERS), n), array.shape
     assert np.isfinite(array).all()
@@ -159,20 +197,20 @@ def kvzip_global_budget(scores, n, prot, p):
     body = total - protected
     flat_body = int(round(p * body))
     target = len(FULL_LAYERS) * flat_body
-    token_scores = array[:, prot:]
-    token_target = target * QSA_BLOCK_SIZE
+    block_scores = array[:, prot:].reshape(len(FULL_LAYERS), body, QSA_BLOCK_SIZE).mean(2)
     if target == 0:
         body_layers = np.zeros(len(FULL_LAYERS), dtype=np.int64)
-    elif token_target == token_scores.size:
+    elif target == block_scores.size:
         body_layers = np.full(len(FULL_LAYERS), body, dtype=np.int64)
     else:
-        selected = np.argpartition(-token_scores.reshape(-1), token_target - 1)[:token_target]
+        selected = np.argpartition(-block_scores.reshape(-1), target - 1)[:target]
         counts = np.bincount(
-            selected // (n - prot), minlength=len(FULL_LAYERS)
+            selected // body, minlength=len(FULL_LAYERS)
         ).astype(np.float64)
-        body_layers = _largest_remainder(
+        quota = (1.0 - alpha) * counts + alpha * float(flat_body)
+        body_layers = _proportional_budget(
             target,
-            np.maximum(counts, 1e-12),
+            np.maximum(quota, 1e-12),
             body,
             min(1, flat_body),
         )
@@ -182,6 +220,26 @@ def kvzip_global_budget(scores, n, prot, p):
     )
     assert np.all((1 <= kept) & (kept <= n))
     return kept.tolist(), (n - kept).tolist()
+
+
+def is_score_budget_qsa(budget):
+    if budget == "kvzip_global":
+        return True
+    if isinstance(budget, str) and budget.startswith("adakv"):
+        rest = budget[5:]
+        val = float(rest) if rest else 0.2
+        assert 0.0 <= val <= 1.0 and np.isfinite(val)
+        return True
+    return False
+
+
+def score_budget_layers_qsa(budget, scores, n, prot, p):
+    if budget == "kvzip_global":
+        return kvzip_global_budget(scores, n, prot, p)
+    assert isinstance(budget, str) and budget.startswith("adakv")
+    rest = budget[5:]
+    alpha = float(rest) if rest else 0.2
+    return adakv_qsa_budget(scores, n, prot, p, alpha=alpha)
 
 
 def _parse_stats_key(sampling_params):
@@ -259,7 +317,7 @@ def _parse_kvc_inner(sampling_params, prompt_tokens=None, sessions=None):
     record = cfg.get("record")
     probe = _parse_probe(cfg, session, n)
     assert method in (
-        "identity", "paper_transfer", "snapkv", "triattention",
+        "identity", "recency", "paper_transfer", "snapkv", "triattention",
         "keydiff"
     ), method
     assert budget in ("flat", "gate"), budget
@@ -328,14 +386,24 @@ def _parse_kvc_inner(sampling_params, prompt_tokens=None, sessions=None):
     }
 
 
-def age_feats(n, device):
-    pos = torch.arange(n, dtype=torch.float32, device=device)
-    length = torch.tensor(float(n), dtype=torch.float32, device=device)
-    return torch.stack(
-        (pos / length, (length - pos) / length,
-         torch.log1p(length - pos) / torch.log1p(length)),
-        dim=1,
+def build_x(feats, n, fi, window, gather_features=None):
+    previous = [
+        j for j, layer in enumerate(LINEAR_LAYERS)
+        if layer < FULL_LAYERS[fi]
+    ][-window:]
+    values = feats[previous, :n]
+    if gather_features is not None:
+        values = gather_features(values)
+    raw = values.float()
+    clamped = torch.stack(
+        (
+            raw[..., 0].clamp(0.0, 1.0),
+            raw[..., 1].clamp(max=0.0),
+            raw[..., 2].clamp(min=0.0),
+        ),
+        dim=-1,
     )
+    return clamped.permute(1, 0, 2, 3).reshape(n, -1)
 
 
 def _load_scorer(path, device):
@@ -348,20 +416,29 @@ def _load_scorer(path, device):
             assert meta["signals"] == ["beta", "g", "vnorm"]
             assert meta["linear_layers"][: len(LINEAR_LAYERS)] == LINEAR_LAYERS
             assert meta["full_layers"][: len(FULL_LAYERS)] == FULL_LAYERS
+            assert not meta.get("uses_age_feats", False), (
+                f"{path} uses deprecated age_feats; retrain with pure GDN signals"
+            )
             kind = meta["kind"]
             if kind != KIND:
                 raise ValueError(f"{path} uses {kind}; retrain the Flash-Next scorer with actual sparse-attention LOO labels")
+            window = int(meta["window"])
             params = []
             for fi in range(len(FULL_LAYERS)):
+                expected_dim = len([layer for layer in LINEAR_LAYERS if layer < FULL_LAYERS[fi]][-window:]) * NUM_GDN_HEADS * 3
                 row = []
                 for kv in range(NUM_KV_HEADS):
                     prefix = f"{kind}__full__L{fi}__kv{kv}__"
-                    row.append({
+                    entry = {
                         key: torch.as_tensor(source[prefix + key], dtype=torch.float32, device=device)
                         for key in ("mu", "sd", "W1", "b1", "W2", "b2")
-                    })
+                    }
+                    assert entry["W1"].shape[1] == expected_dim, (
+                        f"{path} L{fi} kv{kv} input dim {entry['W1'].shape[1]} != pure-GDN {expected_dim}"
+                    )
+                    row.append(entry)
                 params.append(row)
-        cached = _SCORERS[path] = (kind, int(meta["window"]), device, params)
+        cached = _SCORERS[path] = (kind, window, device, params)
     elif cached[2] != device:
         del _SCORERS[path]
         return _load_scorer(path, device)
@@ -398,14 +475,13 @@ def _stacked_params(path, device):
 
 @torch.no_grad()
 def paper_transfer_scores(feats, n, path=SCORER_PATH, gather_features=None):
-    """Predict each KV head's normalized LOO; share the max for QSA selection.
+    """Predict each KV head's normalized LOO from pure GDN signals; share the max for QSA selection.
 
     The 12 layers run as one batched MLP per KV head over token chunks; GDN windows are still
-    gathered per layer.
+    gathered per layer. Same arithmetic as paper_transfer_scores_serial, kept as the reference.
     """
     previous, mu, sd, w1, b1, w2, b2 = _stacked_params(path, feats.device)
     layers, width = len(FULL_LAYERS), w1.shape[-1]
-    age = age_feats(n, feats.device)
     chunk = int(os.environ.get("KVC_SCORER_CHUNK", "8192"))
     out = torch.empty((layers, n), dtype=torch.float32, device=feats.device)
     for start in range(0, n, chunk):
@@ -415,9 +491,18 @@ def paper_transfer_scores(feats, n, path=SCORER_PATH, gather_features=None):
             values = feats[rows_fi, start:end]
             if gather_features is not None:
                 values = gather_features(values)
-            signals = values.permute(1, 0, 2, 3).reshape(end - start, -1).float()
-            rows.append(F.pad(signals, (width - 3 - signals.shape[1], 0)))
-        x = torch.cat((torch.stack(rows), age[start:end].expand(layers, -1, -1)), dim=2)
+            raw = values.float()
+            clamped = torch.stack(
+                (
+                    raw[..., 0].clamp(0.0, 1.0),
+                    raw[..., 1].clamp(max=0.0),
+                    raw[..., 2].clamp(min=0.0),
+                ),
+                dim=-1,
+            )
+            signals = clamped.permute(1, 0, 2, 3).reshape(end - start, -1)
+            rows.append(F.pad(signals, (width - signals.shape[1], 0)))
+        x = torch.stack(rows)
         best = None
         for k in range(NUM_KV_HEADS):
             z = (x - mu[:, k, None]) / sd[:, k, None]
@@ -426,6 +511,82 @@ def paper_transfer_scores(feats, n, path=SCORER_PATH, gather_features=None):
             best = score if best is None else torch.maximum(best, score)
         out[:, start:end] = best
     return out.cpu().numpy().astype(np.float32, copy=False)
+
+
+@torch.no_grad()
+def paper_transfer_scores_serial(feats, n, path=SCORER_PATH, gather_features=None):
+    """Predict each KV head's normalized LOO; share the max for QSA selection."""
+    kind, window, params = _load_scorer(path, feats.device)
+    output = []
+    for fi in range(len(FULL_LAYERS)):
+        x = build_x(feats, n, fi, window, gather_features)
+        head_scores = []
+        for values in params[fi]:
+            assert x.shape[1] == values["W1"].shape[1]
+            hidden = F.gelu(F.linear(
+                (x - values["mu"]) / values["sd"],
+                values["W1"], values["b1"],
+            ))
+            head_scores.append(torch.sigmoid(F.linear(
+                hidden, values["W2"], values["b2"]
+            ))[:, 0])
+        # QSA shares one token list across KV heads. This combines predictions
+        # for selection only; training labels retain the original per-head norm.
+        output.append(torch.stack(head_scores, dim=1).amax(dim=1))
+    return torch.stack(output).cpu().numpy().astype(np.float32, copy=False)
+
+
+def _load_kvzap(path, device):
+    device = torch.device(device)
+    resolved = path or os.environ.get("KVC_KVZAP_PATH") or KVZAP_PATH
+    cached = _KVZAP.get(resolved)
+    if cached is None:
+        with np.load(resolved) as source:
+            meta = json.loads(str(source["meta_json"]))
+            assert list(meta["full_layers"]) == FULL_LAYERS, (
+                f"{resolved} full_layers {meta.get('full_layers')} != {FULL_LAYERS}"
+            )
+            expected_d = int(meta.get("d_model", 2560))
+            assert expected_d > 0, f"invalid Flash-Next KVzap d_model {expected_d}"
+            layers = []
+            for fi in range(len(FULL_LAYERS)):
+                w1 = torch.as_tensor(source[f"L{fi}__W1"], dtype=torch.float32, device=device)
+                b1 = torch.as_tensor(source[f"L{fi}__b1"], dtype=torch.float32, device=device)
+                w2 = torch.as_tensor(source[f"L{fi}__W2"], dtype=torch.float32, device=device)
+                b2 = torch.as_tensor(source[f"L{fi}__b2"], dtype=torch.float32, device=device)
+                assert w1.ndim == 2 and w1.shape[1] == expected_d, (
+                    f"unexpected Flash-Next KVzap W1 shape {tuple(w1.shape)} vs d_model={expected_d}"
+                )
+                assert b1.shape == (w1.shape[0],), f"unexpected Flash-Next KVzap b1 shape {tuple(b1.shape)}"
+                assert w2.shape == (NUM_KV_HEADS, w1.shape[0]) and b2.shape == (NUM_KV_HEADS,), (
+                    f"unexpected Flash-Next KVzap W2/b2 shapes {tuple(w2.shape)} / {tuple(b2.shape)}"
+                )
+                layers.append((w1, b1, w2, b2))
+        cached = _KVZAP[resolved] = (device, layers)
+    elif cached[0] != device:
+        cached = _KVZAP[resolved] = (
+            device,
+            [tuple(t.to(device) for t in row) for row in cached[1]],
+        )
+    return cached[1]
+
+
+@torch.no_grad()
+def kvzap_chunk_scores(hidden, fi, path=None, return_heads=False):
+    """Score post-input_layernorm hidden states ``[T, d_model]`` for QSA layer ``fi``."""
+    assert 0 <= fi < len(FULL_LAYERS)
+    w1, b1, w2, b2 = _load_kvzap(path, hidden.device)[fi]
+    assert hidden.ndim == 2 and hidden.shape[1] == w1.shape[1], (
+        f"unexpected hidden shape {tuple(hidden.shape)} vs {w1.shape[1]}"
+    )
+    chunk = int(os.environ.get("KVC_SCORER_CHUNK", "8192"))
+    total = hidden.shape[0]
+    out = torch.empty((NUM_KV_HEADS, total), dtype=torch.float32, device=hidden.device)
+    for start in range(0, total, chunk):
+        end = min(start + chunk, total)
+        act = F.gelu(F.linear(hidden[start:end].float(), w1, b1))
+        out[:, start:end] = F.linear(act, w2, b2).transpose(0, 1)
+    return out if return_heads else out.amax(0)
 
 
 @torch.no_grad()
@@ -518,14 +679,16 @@ def kvzip_layer_scores(
 
 
 def select_keep(scores, n, prot, k_layers, method):
-    """Select tokens in original order; only unchanged layers reuse old groups."""
+    """Select native 4-token QSA blocks by block-mean score in original order."""
     assert n % QSA_BLOCK_SIZE == prot % QSA_BLOCK_SIZE == 0
-    assert method in (*_SCORE_METHODS, "kvzip", "identity"), method
+    assert method in (*_SCORE_METHODS, "kvzip", "recency", "identity"), method
     assert len(k_layers) == len(FULL_LAYERS)
-    prefix = np.arange(prot, dtype=np.int64)
+    prot_blocks = prot // QSA_BLOCK_SIZE
+    prefix_blocks = np.arange(prot_blocks, dtype=np.int64)
+    offsets = np.arange(QSA_BLOCK_SIZE, dtype=np.int64)
     token_output = []
     block_output = []
-    if method != "identity" and any(k < n for k in k_layers):
+    if method not in ("identity", "recency") and any(k < n for k in k_layers):
         assert scores.shape == (len(FULL_LAYERS), n) and np.isfinite(scores).all()
     for fi in range(len(FULL_LAYERS)):
         k = k_layers[fi]
@@ -535,8 +698,13 @@ def select_keep(scores, n, prot, k_layers, method):
             block_output.append(np.arange(n // QSA_BLOCK_SIZE, dtype=np.int64))
             continue
         assert method != "identity", "identity requires all tokens"
-        body = np.argsort(-scores[fi, prot:], kind="stable")[:k - prot] + prot
-        body = np.sort(body)
-        token_output.append(np.concatenate((prefix, body)))
-        block_output.append(None)  # Rebuild every pruned layer from raw indexer keys.
+        keep_body_blocks = (k - prot) // QSA_BLOCK_SIZE
+        if method == "recency":
+            chosen = np.arange(n // QSA_BLOCK_SIZE - keep_body_blocks, n // QSA_BLOCK_SIZE, dtype=np.int64)
+        else:
+            block_scores = scores[fi, prot:].reshape(-1, QSA_BLOCK_SIZE).mean(1)
+            chosen = np.sort(np.argsort(-block_scores, kind="stable")[:keep_body_blocks] + prot_blocks)
+        kept_blocks = np.concatenate((prefix_blocks, chosen))
+        block_output.append(kept_blocks)
+        token_output.append((kept_blocks[:, None] * QSA_BLOCK_SIZE + offsets).reshape(-1))
     return token_output, block_output

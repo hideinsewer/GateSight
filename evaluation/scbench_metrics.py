@@ -88,6 +88,7 @@ def longdialogue(prediction, labels):
     return float(any(label.upper() in prediction for label in labels))
 
 
+SCORING_VERSION = "scbench-local-v2"
 # Never treat the B in "Based", C in "Clearly", or the article A as an option.
 _CHOICE_LETTER = r"(?-i:([ABCD]))(?=\)(?:\s|[.:;,!?]|$)|[.:;,!?]|\s*$)"
 
@@ -223,7 +224,11 @@ def score_turn(prediction, label, task, turn_task=None, needles=None):
 
 
 def score_one(prediction, label, task, turn_task=None, needles=None):
-    """Score one SCBench row."""
+    """Score one row for SCBench or supplementary benchmarks."""
+    if task in ("gsm8k", "gsm8k_kvzip", "squad", "needle", "aime24", "aime25"):
+        from extra_benchmarks import score_extra
+
+        return score_extra(prediction, label, task)
     return score_turn(prediction, label, task, turn_task, needles)
 
 
@@ -242,6 +247,10 @@ def score_lenient(prediction, label, task, turn_task=None, needles=None):
 def score_summary(values, task):
     """Aggregate scored rows into one arm's summary block."""
     summary = {"mean_score": statistics.fmean(row["score"] for row in values)}
+    if task in ("gsm8k", "gsm8k_kvzip", "squad", "needle", "aime24", "aime25"):
+        from extra_benchmarks import extra_breakdowns
+
+        summary.update(extra_breakdowns(values, task))
     if task in ("scbench_summary_with_needles", "scbench_repoqa_and_kv"):
         grouped = defaultdict(list)
         for row in values:

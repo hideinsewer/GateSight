@@ -17,6 +17,7 @@ os.environ.setdefault("KVC_STATS_KEYS", "1")
 os.environ.setdefault("KVC_SCORER_PATH", str(CONFIGS / "qwen38_27b/mlp_scorers_umax.npz"))
 os.environ.setdefault("KVC_TRI_STATS", str(CONFIGS / "qwen38_27b/tri_stats.npz"))
 os.environ.setdefault("KVC_GATE_PATH", str(CONFIGS / "qwen38_27b/gate_heads.json"))
+os.environ.setdefault("KVC_KVZAP_PATH", str(CONFIGS / "qwen38_27b/kvzap_mlp.npz"))
 
 import kvc_plugin
 from vllm import LLM, SamplingParams
@@ -28,8 +29,14 @@ from ruler_common import (
 from kvzip_prompts import KVZIP_CHUNK, N_SINK, chat_split_texts, reconstruction_pairs_ids
 
 FAMILY_RULES = {"ours": "lpow1.0", "ours_flat": "flat", "ours_pyramid": "pyramid"}
-BASELINE_ARMS = {"snapkv": ("snapkv_qa", "flat"), "kvzip": ("kvzip", "kvzip_global"),
-                 "triattention": ("triattention", "flat"), "keydiff": ("keydiff", "flat")}
+BASELINE_ARMS = {
+    "ours_adakv": ("umax", "adakv"),
+    "snapkv": ("snapkv_qa", "flat"),
+    "kvzip": ("kvzip", "kvzip_global"),
+    "kvzap": ("kvzap", "kvzip_global"),
+    "triattention": ("triattention", "flat"),
+    "keydiff": ("keydiff", "flat"),
+}
 DEFAULT_ARMS = ["ours", "snapkv", "kvzip", "triattention", "keydiff"]
 
 MODEL = os.environ.get("KVC_MODEL", str(MODELS / "Qwen3.8-27B"))
@@ -86,6 +93,11 @@ def main():
     plugin_path = os.path.abspath(kvc_plugin.__file__)
     print(f"KVC_PLUGIN {plugin_path}", flush=True)
     assert Path(plugin_path).resolve().parent.name == "kvc_plugin"
+    if "kvzap" in args.arms:
+        kvzap_path = os.environ["KVC_KVZAP_PATH"]
+        assert Path(kvzap_path).is_file(), (
+            f"missing KVzap scorer {kvzap_path!r}; train it via training/qwen38_27b/train_kvzap.py"
+        )
     items = load_items(args.parquet, args.per_task, args.tasks)
     if args.limit is not None:
         items = items[: args.limit]
@@ -98,6 +110,7 @@ def main():
             scorer=os.environ["KVC_SCORER_PATH"],
             gate=os.environ["KVC_GATE_PATH"],
             tri_stats=os.environ["KVC_TRI_STATS"],
+            **({"kvzap": os.environ["KVC_KVZAP_PATH"]} if "kvzap" in args.arms else {}),
         ),
         "parquet": recorded(args.parquet),
         "parquet_sha256": PARQUET_SHA256,
@@ -163,21 +176,26 @@ def main():
                        for arm in FAMILY_RULES}
         live = set()
         try:
+            probes = [name for name in ("snapkv", "kvzap") if name in arm_budgets]
             cfg = {
                 "compact_at": n,
                 "p": 1.0,
                 "protect": prot,
                 "budget": "flat",
                 "session": {"key": parent, "op": "create"},
-                "probe": ["snapkv"],
                 "forks": [{"key": family_keys[arm][p], "p": p, "budget": FAMILY_RULES[arm]}
                           for arm in family_arms for p in arm_budgets[arm]],
             }
+            if probes:
+                cfg["probe"] = probes
             text, ids, seconds, create_stats = generate(llm, ctx_ids + qp_ids, max_new, cfg)
             live.update([parent, *[family_keys[a][p] for a in family_arms for p in arm_budgets[a]]])
             no_prune_run = {"prediction": text, "token_ids": ids, "score": ruler_score(text, answers, task), "seconds": seconds, "K_layers": list(create_stats["K_layers"])}
             if existing is not None:
                 no_prune_run = existing.get("runs", {}).get("no_prune", no_prune_run)
+            score_sec = {(family_arms[0] if family_arms else "ours"): create_stats["score_seconds"]}
+            if "ours_adakv" in arm_budgets:
+                score_sec["ours_adakv"] = create_stats["score_seconds"]
             report = {
                 "task": task,
                 "i": i,
@@ -185,7 +203,7 @@ def main():
                 "protect": prot,
                 "answers": answers,
                 "runs": {"no_prune": no_prune_run},
-                "score_seconds": {(family_arms[0] if family_arms else "ours"): create_stats["score_seconds"]},
+                "score_seconds": score_sec,
                 "probe_wall_seconds": {"kvzip": 0.0},
             }
             pairs = reconstruction_pairs_ids(tok, ctx_ids, suffix_ids, KVZIP_CHUNK) if "kvzip" in arm_budgets else []

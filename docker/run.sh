@@ -90,7 +90,7 @@ docker_command+=(
     -e "KVC_TP=$tp"
     -e "CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((tp - 1)))"
 )
-for name in HF_ENDPOINT KVC_GPU_UTIL KVC_MODEL KVC_SCORER_PATH KVC_TRI_STATS KVC_GATE_PATH KVC_EVAL_EXTRA_ARGS KVC_PLE VLLM_PLE_CPU_OFFLOAD; do
+for name in HF_ENDPOINT KVC_GPU_UTIL KVC_MODEL KVC_SCORER_PATH KVC_KVZAP_PATH KVC_TRI_STATS KVC_GATE_PATH KVC_EVAL_EXTRA_ARGS KVC_PLE VLLM_PLE_CPU_OFFLOAD; do
     if printenv "$name" >/dev/null 2>&1; then
         docker_command+=(-e "$name")
     fi

@@ -56,10 +56,10 @@ for task in "${tasks[@]}"; do
     echo "[$(date -u +%FT%TZ)] 27b allocation $task" | tee -a "$log"
     if [[ $task == ruler_4096 ]]; then
         evaluator=$workspace/evaluation/ruler_eval_vllm.py
-        task_args=(--tasks cwe niah_multiquery niah_multivalue niah_single_3 --per-task "$ruler_count" --arms ours ours_flat ours_pyramid)
+        task_args=(--tasks cwe niah_multiquery niah_multivalue niah_single_3 --per-task "$ruler_count" --arms ours ours_flat ours_pyramid ours_adakv)
     else
         evaluator=$workspace/evaluation/scbench_eval.py
-        task_args=(--task "$task" --n-contexts "$n_contexts" --methods ours ours_flat ours_pyramid)
+        task_args=(--task "$task" --n-contexts "$n_contexts" --methods ours ours_flat ours_pyramid ours_adakv)
     fi
     python "$evaluator" "${task_args[@]}" --budgets "${budgets[@]}" --out "$json" --resume 2>&1 | tee -a "$log"
 done
